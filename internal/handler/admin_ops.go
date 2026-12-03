@@ -1,0 +1,686 @@
+package handler
+
+import (
+	"bytes"
+	"context"
+	"encoding/csv"
+	"errors"
+	"fmt"
+	"html"
+	"math"
+	"net/http"
+	"strings"
+	"time"
+
+	"indoraajje-api/internal/service"
+
+	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type AdminOpsHandler struct {
+	db    *pgxpool.Pool
+	email *service.EmailService
+}
+
+func NewAdminOpsHandler(db *pgxpool.Pool, email *service.EmailService) *AdminOpsHandler {
+	return &AdminOpsHandler{db: db, email: email}
+}
+
+// ==================== DASHBOARD METRICS ====================
+
+func (h *AdminOpsHandler) DashboardMetrics(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	var customers, pkgDraft, pkgAction, shpReq, shpPayPending, shpPayApproval, shpReady, shpShipped, shopReq, shopQuoted int
+	err := h.db.QueryRow(ctx, `
+		SELECT
+			(SELECT COUNT(*) FROM users WHERE role = 'CUSTOMER' AND deleted_at IS NULL),
+			(SELECT COUNT(*) FROM packages WHERE status = 'DRAFT' AND deleted_at IS NULL),
+			(SELECT COUNT(*) FROM packages WHERE status = 'ACTION_REQUIRED' AND deleted_at IS NULL),
+			(SELECT COUNT(*) FROM shipments WHERE status = 'SHIP_REQUEST' AND deleted_at IS NULL),
+			(SELECT COUNT(*) FROM shipments WHERE status = 'PENDING_PAYMENT' AND payment_status = 'UNPAID' AND deleted_at IS NULL),
+			(SELECT COUNT(*) FROM invoices WHERE status = 'PENDING_APPROVAL'),
+			(SELECT COUNT(*) FROM shipments WHERE status = 'READY_TO_SHIP' AND deleted_at IS NULL),
+			(SELECT COUNT(*) FROM shipments WHERE status = 'SHIPPED' AND deleted_at IS NULL),
+			(SELECT COUNT(*) FROM shopping_requests WHERE status = 'PENDING_QUOTE' AND deleted_at IS NULL),
+			(SELECT COUNT(*) FROM shopping_requests WHERE status = 'QUOTED' AND deleted_at IS NULL)
+	`).Scan(&customers, &pkgDraft, &pkgAction, &shpReq, &shpPayPending, &shpPayApproval, &shpReady, &shpShipped, &shopReq, &shopQuoted)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"metrics": gin.H{
+			"customers":          customers,
+			"packagesDraft":      pkgDraft,
+			"packagesActionReq":  pkgAction,
+			"shipmentsRequest":   shpReq,
+			"shipmentsPayUnpaid": shpPayPending,
+			"invoicesApproval":   shpPayApproval,
+			"shipmentsReady":     shpReady,
+			"shipmentsShipped":   shpShipped,
+			"shoppingRequested":  shopReq,
+			"shoppingQuoted":     shopQuoted,
+		},
+	})
+}
+
+// ==================== PACKAGES ====================
+
+func (h *AdminOpsHandler) ListPackages(c *gin.Context) {
+	limit, offset := parsePagination(c, 20, 100)
+	statusFilter := strings.TrimSpace(c.Query("status"))
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	rows, err := h.db.Query(ctx, `
+		SELECT p.id::text, p.package_no, COALESCE(r.code, '-') AS rack_code, p.local_tracking_no,
+		       p.courier_local, u.name, u.suite_no, p.received_at, p.actual_weight_kg, p.vol_weight_kg,
+		       p.invoice_verify_status, p.status
+		FROM packages p
+		JOIN users u ON u.id = p.user_id
+		LEFT JOIN racks r ON r.id = p.rack_id
+		WHERE p.deleted_at IS NULL AND ($1 = '' OR p.status = $1)
+		ORDER BY p.received_at DESC
+		LIMIT $2 OFFSET $3
+	`, statusFilter, limit, offset)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	defer rows.Close()
+
+	type rowDTO struct {
+		ID                  string    `json:"id"`
+		PackageNo           string    `json:"packageNo"`
+		Rack                string    `json:"rack"`
+		TrackingNo          string    `json:"trackingNo"`
+		CourierLocal        string    `json:"courierLocal"`
+		CustomerName        string    `json:"customerName"`
+		SuiteNo             string    `json:"suiteNo"`
+		ReceivedAt          time.Time `json:"receivedAt"`
+		WeightKg            float64   `json:"weightKg"`
+		VolWeightKg         float64   `json:"volWeightKg"`
+		InvoiceVerifyStatus string    `json:"invoiceVerifyStatus"`
+		Status              string    `json:"status"`
+	}
+	items := []rowDTO{}
+	for rows.Next() {
+		var r rowDTO
+		if err := rows.Scan(&r.ID, &r.PackageNo, &r.Rack, &r.TrackingNo, &r.CourierLocal,
+			&r.CustomerName, &r.SuiteNo, &r.ReceivedAt, &r.WeightKg, &r.VolWeightKg, &r.InvoiceVerifyStatus, &r.Status); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "scan error"})
+			return
+		}
+		items = append(items, r)
+	}
+
+	c.JSON(http.StatusOK, gin.H{"packages": items})
+}
+
+func (h *AdminOpsHandler) CreatePackage(c *gin.Context) {
+	var req struct {
+		SuiteNo         string  `json:"suiteNo" binding:"required"`
+		RackCode        string  `json:"rackCode"`
+		LocalTrackingNo string  `json:"localTrackingNo"`
+		CourierLocal    string  `json:"courierLocal"`
+		Description     string  `json:"description" binding:"required"`
+		ActualWeightKg  float64 `json:"actualWeightKg" binding:"required,gt=0"`
+		LengthCm        float64 `json:"lengthCm"`
+		WidthCm         float64 `json:"widthCm"`
+		HeightCm        float64 `json:"heightCm"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid package payload"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	var userID, userEmail, userName string
+	if err := h.db.QueryRow(ctx, `
+		SELECT id::text, email, name FROM users WHERE suite_no = $1 AND deleted_at IS NULL
+	`, strings.TrimSpace(req.SuiteNo)).Scan(&userID, &userEmail, &userName); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "suiteNo not found"})
+		return
+	}
+
+	var rackID *string
+	if strings.TrimSpace(req.RackCode) != "" {
+		var rID string
+		if err := h.db.QueryRow(ctx, `SELECT id::text FROM racks WHERE code = $1`, strings.TrimSpace(req.RackCode)).Scan(&rID); err == nil {
+			rackID = &rID
+		}
+	}
+
+	var seq int64
+	if err := h.db.QueryRow(ctx, `SELECT nextval('package_no_seq')`).Scan(&seq); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "sequence error"})
+		return
+	}
+	pkgNo := fmt.Sprintf("PKG-%s-%03d", time.Now().UTC().Format("0601"), seq)
+	volWeight := math.Round(((req.LengthCm*req.WidthCm*req.HeightCm)/5000)*100) / 100
+
+	var id string
+	err := h.db.QueryRow(ctx, `
+		INSERT INTO packages (
+			package_no, user_id, rack_id, source, local_tracking_no, courier_local,
+			description, actual_weight_kg, length_cm, width_cm, height_cm, vol_weight_kg,
+			invoice_verify_status, status
+		)
+		VALUES ($1, $2, $3, 'SELF', $4, $5, $6, $7, $8, $9, $10, $11, 'PENDING_REVIEW', 'ACTION_REQUIRED')
+		RETURNING id::text
+	`, pkgNo, userID, rackID, strings.TrimSpace(req.LocalTrackingNo), strings.TrimSpace(req.CourierLocal),
+		strings.TrimSpace(req.Description), req.ActualWeightKg, req.LengthCm, req.WidthCm, req.HeightCm, volWeight).Scan(&id)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to register package"})
+		return
+	}
+
+	_, _ = h.db.Exec(ctx, `
+		INSERT INTO notifications (user_id, title, body, href)
+		VALUES ($1, $2, $3, '/dashboard/warehouse')
+	`, userID, "Package Arrived at Warehouse", fmt.Sprintf("Package %s (%s) arrived at Tangerang Hub.", pkgNo, req.Description))
+
+	_ = h.email.SendTransactional(
+		ctx,
+		userEmail,
+		userName,
+		"Package Arrived — "+pkgNo,
+		fmt.Sprintf("<p>Hi %s,</p><p>Your package <strong>%s</strong> (%s) has arrived at our Tangerang warehouse.</p>", html.EscapeString(userName), pkgNo, html.EscapeString(req.Description)),
+	)
+
+	c.JSON(http.StatusCreated, gin.H{"id": id, "packageNo": pkgNo, "status": "ACTION_REQUIRED"})
+}
+
+func (h *AdminOpsHandler) VerifyPackageInvoice(c *gin.Context) {
+	pkgID := c.Param("id")
+	actorID := c.GetString("userID")
+	var req struct {
+		Action       string `json:"action" binding:"required,oneof=APPROVE REJECT"`
+		RejectReason string `json:"rejectReason"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "action must be APPROVE or REJECT"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	newInvStatus := "APPROVED"
+	newPkgStatus := "READY_TO_SEND"
+	if req.Action == "REJECT" {
+		newInvStatus = "REJECTED"
+		newPkgStatus = "ACTION_REQUIRED"
+	}
+
+	var userID, pkgNo string
+	err := h.db.QueryRow(ctx, `
+		UPDATE packages
+		SET invoice_verify_status = $1, reject_reason = $2, status = $3
+		WHERE id = $4 AND deleted_at IS NULL
+		RETURNING user_id::text, package_no
+	`, newInvStatus, strings.TrimSpace(req.RejectReason), newPkgStatus, pkgID).Scan(&userID, &pkgNo)
+	if errors.Is(err, pgx.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "package not found"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+
+	_, _ = h.db.Exec(ctx, `
+		INSERT INTO audit_logs (actor_user_id, action, entity_type, entity_id)
+		VALUES ($1, $2, 'package', $3)
+	`, actorID, "VERIFY_INVOICE_"+req.Action, pkgID)
+
+	_, _ = h.db.Exec(ctx, `
+		INSERT INTO notifications (user_id, title, body, href)
+		VALUES ($1, $2, $3, '/dashboard/self-shopping')
+	`, userID, fmt.Sprintf("Invoice %s for %s", newInvStatus, pkgNo), req.RejectReason)
+
+	c.JSON(http.StatusOK, gin.H{"packageNo": pkgNo, "invoiceVerifyStatus": newInvStatus, "status": newPkgStatus})
+}
+
+func (h *AdminOpsHandler) DeletePackage(c *gin.Context) {
+	pkgID := c.Param("id")
+	actorID := c.GetString("userID")
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	tag, err := h.db.Exec(ctx, `UPDATE packages SET deleted_at = NOW(), status = 'DISCARDED' WHERE id = $1 AND deleted_at IS NULL`, pkgID)
+	if err != nil || tag.RowsAffected() == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "package not found"})
+		return
+	}
+	_, _ = h.db.Exec(ctx, `INSERT INTO audit_logs (actor_user_id, action, entity_type, entity_id) VALUES ($1, 'DELETE_PACKAGE', 'package', $2)`, actorID, pkgID)
+	c.JSON(http.StatusOK, gin.H{"message": "package discarded"})
+}
+
+// ==================== SHOPPING REQUESTS (QUOTATION & PURCHASED) ====================
+
+func (h *AdminOpsHandler) ListShopping(c *gin.Context) {
+	limit, offset := parsePagination(c, 20, 100)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	rows, err := h.db.Query(ctx, `
+		SELECT sr.id::text, sr.order_no, sr.created_at, u.name, u.suite_no, sr.product_name,
+		       sr.qty, sr.status, sr.item_price_usd, sr.margin_usd, sr.total_quote_usd
+		FROM shopping_requests sr
+		JOIN users u ON u.id = sr.user_id
+		WHERE sr.deleted_at IS NULL
+		ORDER BY sr.created_at DESC
+		LIMIT $1 OFFSET $2
+	`, limit, offset)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	defer rows.Close()
+
+	type rowDTO struct {
+		ID            string    `json:"id"`
+		OrderNo       string    `json:"orderNo"`
+		RequestedAt   time.Time `json:"requestedAt"`
+		CustomerName  string    `json:"customerName"`
+		SuiteNo       string    `json:"suiteNo"`
+		ProductName   string    `json:"productName"`
+		Qty           int       `json:"qty"`
+		Status        string    `json:"status"`
+		ItemPriceUsd  *float64  `json:"itemPriceUsd,omitempty"`
+		MarginUsd     *float64  `json:"marginUsd,omitempty"`
+		TotalQuoteUsd *float64  `json:"totalQuoteUsd,omitempty"`
+	}
+	items := []rowDTO{}
+	for rows.Next() {
+		var r rowDTO
+		if err := rows.Scan(&r.ID, &r.OrderNo, &r.RequestedAt, &r.CustomerName, &r.SuiteNo,
+			&r.ProductName, &r.Qty, &r.Status, &r.ItemPriceUsd, &r.MarginUsd, &r.TotalQuoteUsd); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "scan error"})
+			return
+		}
+		items = append(items, r)
+	}
+
+	c.JSON(http.StatusOK, gin.H{"requests": items})
+}
+
+// SendQuotation allows both ADMIN (POST) and SUPER_ADMIN to quote an Assisted Shopping request.
+func (h *AdminOpsHandler) SendQuotation(c *gin.Context) {
+	reqID := c.Param("id")
+	var req struct {
+		ItemPriceUsd float64 `json:"itemPriceUsd" binding:"required,gt=0"`
+		MarginUsd    float64 `json:"marginUsd" binding:"gte=0"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid quotation values"})
+		return
+	}
+
+	total := math.Round((req.ItemPriceUsd+req.MarginUsd)*100) / 100
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	var userID, orderNo string
+	err := h.db.QueryRow(ctx, `
+		UPDATE shopping_requests
+		SET item_price_usd = $1, margin_usd = $2, total_quote_usd = $3, status = 'QUOTED'
+		WHERE id = $4 AND deleted_at IS NULL
+		RETURNING user_id::text, order_no
+	`, req.ItemPriceUsd, req.MarginUsd, total, reqID).Scan(&userID, &orderNo)
+	if errors.Is(err, pgx.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "shopping request not found"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+
+	_, _ = h.db.Exec(ctx, `
+		INSERT INTO notifications (user_id, title, body, href)
+		VALUES ($1, $2, $3, '/dashboard/assisted-shopping')
+	`, userID, "Quotation Ready — "+orderNo, fmt.Sprintf("Total quote is $%.2f USD. Please review and approve.", total))
+
+	c.JSON(http.StatusOK, gin.H{"orderNo": orderNo, "totalQuoteUsd": total, "status": "QUOTED"})
+}
+
+// ==================== INVOICES APPROVAL ====================
+
+func (h *AdminOpsHandler) ApproveInvoicePayment(c *gin.Context) {
+	invID := c.Param("id")
+	actorID := c.GetString("userID")
+	var req struct {
+		Action string `json:"action" binding:"required,oneof=APPROVE REJECT"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "action must be APPROVE or REJECT"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	tx, err := h.db.Begin(ctx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	defer tx.Rollback(ctx)
+
+	var invType, refID, userID, invNo string
+	newStatus := "PAID"
+	if req.Action == "REJECT" {
+		newStatus = "REJECTED"
+	}
+
+	err = tx.QueryRow(ctx, `
+		UPDATE invoices SET status = $1
+		WHERE id = $2
+		RETURNING type, reference_id::text, user_id::text, invoice_no
+	`, newStatus, invID).Scan(&invType, &refID, &userID, &invNo)
+	if errors.Is(err, pgx.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "invoice not found"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+
+	if newStatus == "PAID" {
+		if invType == "ASSISTED_PURCHASE" {
+			_, _ = tx.Exec(ctx, `UPDATE shopping_requests SET status = 'PAID' WHERE id = $1`, refID)
+		} else if invType == "SHIPPING_FREIGHT" {
+			_, _ = tx.Exec(ctx, `UPDATE shipments SET payment_status = 'PAID', status = 'READY_TO_SHIP' WHERE id = $1`, refID)
+		}
+	}
+
+	_, _ = tx.Exec(ctx, `
+		INSERT INTO audit_logs (actor_user_id, action, entity_type, entity_id)
+		VALUES ($1, $2, 'invoice', $3)
+	`, actorID, "PAYMENT_"+req.Action, invID)
+
+	_, _ = tx.Exec(ctx, `
+		INSERT INTO notifications (user_id, title, body, href)
+		VALUES ($1, $2, $3, '/dashboard/invoices')
+	`, userID, fmt.Sprintf("Invoice %s — %s", invNo, newStatus), "Payment review completed by admin.")
+
+	if err := tx.Commit(ctx); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"invoiceNo": invNo, "status": newStatus})
+}
+
+// ==================== SHIPMENTS & MANUAL CHECKPOINT ====================
+
+func (h *AdminOpsHandler) ListShipments(c *gin.Context) {
+	limit, offset := parsePagination(c, 20, 100)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	rows, err := h.db.Query(ctx, `
+		SELECT s.id::text, s.shipment_no, s.tracking_code, s.courier, s.courier_awb,
+		       u.name, u.suite_no, s.to_country, s.created_at, s.status,
+		       COUNT(sp.package_id)::int AS packages_count, s.payment_status, s.locked
+		FROM shipments s
+		JOIN users u ON u.id = s.user_id
+		LEFT JOIN shipment_packages sp ON sp.shipment_id = s.id
+		WHERE s.deleted_at IS NULL
+		GROUP BY s.id, u.name, u.suite_no
+		ORDER BY s.created_at DESC
+		LIMIT $1 OFFSET $2
+	`, limit, offset)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	defer rows.Close()
+
+	type rowDTO struct {
+		ID            string    `json:"id"`
+		ShipmentNo    string    `json:"shipmentNo"`
+		TrackingCode  string    `json:"trackingCode"`
+		Courier       string    `json:"courier"`
+		CourierAwb    string    `json:"courierAwb"`
+		CustomerName  string    `json:"customerName"`
+		SuiteNo       string    `json:"suiteNo"`
+		ToCountry     string    `json:"toCountry"`
+		CreatedAt     time.Time `json:"createdAt"`
+		Status        string    `json:"status"`
+		PackagesCount int       `json:"packagesCount"`
+		Payment       string    `json:"payment"`
+		Locked        bool      `json:"locked"`
+	}
+	items := []rowDTO{}
+	for rows.Next() {
+		var r rowDTO
+		if err := rows.Scan(&r.ID, &r.ShipmentNo, &r.TrackingCode, &r.Courier, &r.CourierAwb,
+			&r.CustomerName, &r.SuiteNo, &r.ToCountry, &r.CreatedAt, &r.Status,
+			&r.PackagesCount, &r.Payment, &r.Locked); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "scan error"})
+			return
+		}
+		items = append(items, r)
+	}
+
+	c.JSON(http.StatusOK, gin.H{"shipments": items})
+}
+
+func (h *AdminOpsHandler) AddTrackingEvent(c *gin.Context) {
+	shipmentID := c.Param("id")
+	var req struct {
+		Location    string `json:"location" binding:"required"`
+		Status      string `json:"status" binding:"required,oneof=WAREHOUSE_RECEIVED IN_TRANSIT CUSTOMS_CLEARANCE OUT_FOR_DELIVERY DELIVERED EXCEPTION_HOLD"`
+		Description string `json:"description" binding:"required"`
+		CourierAwb  string `json:"courierAwb"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid tracking event payload"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	tx, err := h.db.Begin(ctx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	defer tx.Rollback(ctx)
+
+	if strings.TrimSpace(req.CourierAwb) != "" {
+		_, _ = tx.Exec(ctx, `UPDATE shipments SET courier_awb = $1, status = 'SHIPPED' WHERE id = $2`, strings.TrimSpace(req.CourierAwb), shipmentID)
+	}
+
+	var id string
+	err = tx.QueryRow(ctx, `
+		INSERT INTO tracking_events (shipment_id, timestamp_utc, location, status, description, source)
+		VALUES ($1, NOW(), $2, $3, $4, 'MANUAL_ADMIN')
+		RETURNING id::text
+	`, shipmentID, strings.TrimSpace(req.Location), req.Status, strings.TrimSpace(req.Description)).Scan(&id)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "shipment not found or invalid data"})
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+
+	c.JSON(http.StatusCreated, gin.H{"id": id, "status": req.Status})
+}
+
+// ==================== CUSTOMERS, RACKS & CSV REPORTS ====================
+
+func (h *AdminOpsHandler) ListCustomers(c *gin.Context) {
+	limit, offset := parsePagination(c, 20, 100)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	rows, err := h.db.Query(ctx, `
+		SELECT id::text, suite_no, name, email, phone, verified, active, created_at
+		FROM users
+		WHERE role = 'CUSTOMER' AND deleted_at IS NULL
+		ORDER BY created_at DESC
+		LIMIT $1 OFFSET $2
+	`, limit, offset)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	defer rows.Close()
+
+	type custDTO struct {
+		ID        string    `json:"id"`
+		SuiteNo   string    `json:"suiteNo"`
+		Name      string    `json:"name"`
+		Email     string    `json:"email"`
+		Phone     string    `json:"phone"`
+		Verified  bool      `json:"verified"`
+		Active    bool      `json:"active"`
+		CreatedAt time.Time `json:"createdAt"`
+	}
+	items := []custDTO{}
+	for rows.Next() {
+		var u custDTO
+		if err := rows.Scan(&u.ID, &u.SuiteNo, &u.Name, &u.Email, &u.Phone, &u.Verified, &u.Active, &u.CreatedAt); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "scan error"})
+			return
+		}
+		items = append(items, u)
+	}
+
+	c.JSON(http.StatusOK, gin.H{"customers": items})
+}
+
+func (h *AdminOpsHandler) ListRacks(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	rows, err := h.db.Query(ctx, `SELECT id::text, code, zone, capacity, active FROM racks ORDER BY code ASC`)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	defer rows.Close()
+
+	type rackDTO struct {
+		ID       string `json:"id"`
+		Code     string `json:"code"`
+		Zone     string `json:"zone"`
+		Capacity int    `json:"capacity"`
+		Active   bool   `json:"active"`
+	}
+	items := []rackDTO{}
+	for rows.Next() {
+		var r rackDTO
+		if err := rows.Scan(&r.ID, &r.Code, &r.Zone, &r.Capacity, &r.Active); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "scan error"})
+			return
+		}
+		items = append(items, r)
+	}
+	c.JSON(http.StatusOK, gin.H{"racks": items})
+}
+
+func (h *AdminOpsHandler) CreateRack(c *gin.Context) {
+	var req struct {
+		Code     string `json:"code" binding:"required"`
+		Zone     string `json:"zone"`
+		Capacity int    `json:"capacity" binding:"required,gt=0"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid rack payload"})
+		return
+	}
+	if req.Zone == "" {
+		req.Zone = "MAIN"
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	var id string
+	err := h.db.QueryRow(ctx, `
+		INSERT INTO racks (code, zone, capacity, active) VALUES ($1, $2, $3, TRUE) RETURNING id::text
+	`, strings.ToUpper(strings.TrimSpace(req.Code)), strings.TrimSpace(req.Zone), req.Capacity).Scan(&id)
+	if err != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": "rack code already exists"})
+		return
+	}
+
+	c.JSON(http.StatusCreated, gin.H{"id": id, "code": strings.ToUpper(strings.TrimSpace(req.Code))})
+}
+
+func (h *AdminOpsHandler) ExportReportCSV(c *gin.Context) {
+	reportType := c.Param("type")
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)
+	defer cancel()
+
+	var buf bytes.Buffer
+	w := csv.NewWriter(&buf)
+
+	switch reportType {
+	case "packages":
+		_ = w.Write([]string{"PackageNo", "SuiteNo", "Source", "WeightKg", "Status", "ReceivedAt"})
+		rows, err := h.db.Query(ctx, `
+			SELECT p.package_no, u.suite_no, p.source, p.actual_weight_kg, p.status, p.received_at
+			FROM packages p JOIN users u ON u.id = p.user_id
+			WHERE p.deleted_at IS NULL ORDER BY p.received_at DESC LIMIT 1000
+		`)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+			return
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var pNo, sNo, src, st string
+			var wt float64
+			var dt time.Time
+			if rows.Scan(&pNo, &sNo, &src, &wt, &st, &dt) == nil {
+				_ = w.Write([]string{pNo, sNo, src, fmt.Sprintf("%.2f", wt), st, dt.Format(time.RFC3339)})
+			}
+		}
+	case "revenue":
+		_ = w.Write([]string{"InvoiceNo", "SuiteNo", "Type", "AmountIDR", "AmountUSD", "AmountMVR", "Status", "CreatedAt"})
+		rows, err := h.db.Query(ctx, `
+			SELECT i.invoice_no, u.suite_no, i.type, i.amount_idr, i.amount_usd, i.amount_mvr, i.status, i.created_at
+			FROM invoices i JOIN users u ON u.id = i.user_id
+			ORDER BY i.created_at DESC LIMIT 1000
+		`)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+			return
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var iNo, sNo, tp, st string
+			var idr, usd, mvr float64
+			var dt time.Time
+			if rows.Scan(&iNo, &sNo, &tp, &idr, &usd, &mvr, &st, &dt) == nil {
+				_ = w.Write([]string{iNo, sNo, tp, fmt.Sprintf("%.0f", idr), fmt.Sprintf("%.2f", usd), fmt.Sprintf("%.2f", mvr), st, dt.Format(time.RFC3339)})
+			}
+		}
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "unsupported report type (use packages or revenue)"})
+		return
+	}
+
+	w.Flush()
+	c.Header("Content-Type", "text/csv")
+	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%s-report.csv", reportType))
+	c.Data(http.StatusOK, "text/csv", buf.Bytes())
+}

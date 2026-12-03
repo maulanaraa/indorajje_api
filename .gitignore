@@ -1,0 +1,6 @@
+.env
+.env.local
+.env.*.local
+*.exe
+tmp/
+.DS_Store

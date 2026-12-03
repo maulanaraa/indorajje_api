@@ -1,0 +1,135 @@
+package server
+
+import (
+	"time"
+
+	"indoraajje-api/internal/config"
+	"indoraajje-api/internal/handler"
+	"indoraajje-api/internal/middleware"
+	"indoraajje-api/internal/service"
+
+	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
+	if cfg.AppEnv == "production" {
+		gin.SetMode(gin.ReleaseMode)
+	}
+
+	router := gin.New()
+	router.Use(gin.Recovery())
+	router.Use(gin.Logger())
+	router.Use(middleware.StrictCORS(cfg.CORSAllowedOrigins))
+	router.Use(middleware.RequestTimeout(15 * time.Second))
+
+	health := handler.NewHealthHandler(dbPool)
+	emailSvc := service.NewEmailService(cfg.BrevoAPIKey, cfg.BrevoSenderEmail, cfg.BrevoSenderName)
+	r2Svc := service.NewR2StorageService(cfg.R2AccountID, cfg.R2AccessKeyID, cfg.R2SecretAccessKey, cfg.R2BucketName)
+	trackSvc := service.NewTrackingService(cfg.DHLAPIKey, cfg.Track17APIKey)
+	auth := handler.NewAuthHandler(dbPool, cfg, emailSvc)
+	adminUsers := handler.NewAdminUserHandler(dbPool, emailSvc)
+	adminOps := handler.NewAdminOpsHandler(dbPool, emailSvc)
+	notifs := handler.NewNotificationHandler(dbPool)
+	customer := handler.NewCustomerHandler(dbPool)
+	storage := handler.NewStorageHandler(r2Svc)
+	pub := handler.NewPublicHandler(dbPool, trackSvc)
+
+	publicRateLimit := middleware.RateLimitByIP(30, time.Minute)
+
+	router.GET("/healthz", health.Check)
+
+	v1 := router.Group("/api/v1")
+	{
+		v1.GET("/healthz", health.Check)
+		v1.GET("/rates", pub.ListRates)
+		v1.GET("/track/:code", publicRateLimit, pub.TrackShipment)
+
+		authGroup := v1.Group("/auth")
+		{
+			authGroup.POST("/register", publicRateLimit, auth.Register)
+			authGroup.POST("/verify-email", auth.VerifyEmail)
+			authGroup.POST("/resend-verification", publicRateLimit, auth.ResendVerification)
+			authGroup.POST("/google", publicRateLimit, auth.GoogleAuth)
+			authGroup.POST("/login", publicRateLimit, auth.Login)
+			authGroup.POST("/refresh", auth.Refresh)
+			authGroup.POST("/logout", auth.Logout)
+			authGroup.POST("/forgot-password", publicRateLimit, auth.ForgotPassword)
+			authGroup.POST("/reset-password", auth.ResetPassword)
+
+			authed := authGroup.Group("")
+			authed.Use(middleware.RequireAuth(cfg.JWTAccessSecret))
+			authed.GET("/me", auth.Me)
+			authed.POST("/change-password", auth.ChangePassword)
+		}
+
+		notifGroup := v1.Group("/notifications")
+		notifGroup.Use(middleware.RequireAuth(cfg.JWTAccessSecret))
+		{
+			notifGroup.GET("", notifs.List)
+			notifGroup.POST("/read-all", notifs.MarkAllRead)
+			notifGroup.POST("/:id/read", notifs.MarkRead)
+		}
+
+		customerGroup := v1.Group("/customer")
+		customerGroup.Use(middleware.RequireAuth(cfg.JWTAccessSecret, "CUSTOMER", "SUPER_ADMIN"))
+		{
+			customerGroup.GET("/addresses", customer.ListAddresses)
+			customerGroup.POST("/addresses", customer.CreateAddress)
+			customerGroup.DELETE("/addresses/:id", customer.DeleteAddress)
+
+			customerGroup.GET("/assisted-shopping", customer.ListAssistedShopping)
+			customerGroup.POST("/assisted-shopping", customer.CreateAssistedShopping)
+			customerGroup.POST("/assisted-shopping/:id/approve", customer.ApproveAssistedQuote)
+
+			customerGroup.GET("/self-shopping", customer.ListSelfShopping)
+			customerGroup.POST("/self-shopping", customer.CreateSelfShopping)
+
+			customerGroup.GET("/packages", customer.ListPackages)
+			customerGroup.POST("/shipments/checkout", customer.CheckoutShipment)
+			customerGroup.GET("/shipments", customer.ListShipments)
+
+			customerGroup.GET("/invoices", customer.ListInvoices)
+			customerGroup.POST("/invoices/:id/pay", customer.SubmitPaymentProof)
+		}
+
+		storageGroup := v1.Group("/storage")
+		storageGroup.Use(middleware.RequireAuth(cfg.JWTAccessSecret))
+		{
+			storageGroup.POST("/presign-upload", storage.PresignUpload)
+			storageGroup.GET("/presign-view", storage.PresignView)
+		}
+
+		// Admin panel routes: ADMIN can read (GET) & create (POST), but CANNOT edit (PUT/PATCH) or delete (DELETE).
+		// Only SUPER_ADMIN has full edit/delete & staff management permissions.
+		adminGroup := v1.Group("/admin")
+		adminGroup.Use(middleware.RequireAuth(cfg.JWTAccessSecret, "ADMIN", "SUPER_ADMIN"))
+		adminGroup.Use(middleware.EnforceAdminWriteRules())
+		{
+			adminGroup.GET("/dashboard/metrics", adminOps.DashboardMetrics)
+
+			adminGroup.GET("/packages", adminOps.ListPackages)
+			adminGroup.POST("/packages", adminOps.CreatePackage)
+			adminGroup.POST("/packages/:id/verify-invoice", adminOps.VerifyPackageInvoice)
+			adminGroup.DELETE("/packages/:id", adminOps.DeletePackage)
+
+			adminGroup.GET("/shopping", adminOps.ListShopping)
+			adminGroup.POST("/shopping/:id/quote", adminOps.SendQuotation)
+
+			adminGroup.POST("/invoices/:id/approve", adminOps.ApproveInvoicePayment)
+
+			adminGroup.GET("/shipments", adminOps.ListShipments)
+			adminGroup.POST("/shipments/:id/events", adminOps.AddTrackingEvent)
+
+			adminGroup.GET("/customers", adminOps.ListCustomers)
+			adminGroup.GET("/racks", adminOps.ListRacks)
+			adminGroup.POST("/racks", adminOps.CreateRack)
+			adminGroup.GET("/reports/:type", adminOps.ExportReportCSV)
+
+			adminGroup.GET("/users", adminUsers.ListStaff)
+			adminGroup.POST("/users", middleware.RequireAuth(cfg.JWTAccessSecret, "SUPER_ADMIN"), adminUsers.CreateStaff)
+		}
+	}
+
+	return router
+}
