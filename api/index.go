@@ -30,6 +30,7 @@ func getRouter() (*gin.Engine, error) {
 			return
 		}
 		database.EnsureSuperAdmin(context.Background(), pool, cfg.SeedSuperAdminEmail, cfg.SeedSuperAdminPassword)
+		database.EnsureTariffs(context.Background(), pool)
 		router = server.SetupRouter(cfg, pool)
 	})
 	return router, initErr
