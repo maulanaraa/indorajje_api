@@ -109,12 +109,15 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 			adminGroup.GET("/dashboard/metrics", adminOps.DashboardMetrics)
 
 			adminGroup.GET("/packages", adminOps.ListPackages)
+			adminGroup.GET("/packages/by-tracking/:tracking", adminOps.FindPackageByTracking)
+			adminGroup.GET("/packages/:id", adminOps.GetPackageDetail)
 			adminGroup.POST("/packages", adminOps.CreatePackage)
 			adminGroup.POST("/packages/:id/verify-invoice", adminOps.VerifyPackageInvoice)
 			adminGroup.DELETE("/packages/:id", adminOps.DeletePackage)
 
 			adminGroup.GET("/shopping", adminOps.ListShopping)
 			adminGroup.POST("/shopping/:id/quote", adminOps.SendQuotation)
+			adminGroup.POST("/shopping/:id/map-items", adminOps.MapShoppingItems)
 
 			adminGroup.POST("/invoices/:id/approve", adminOps.ApproveInvoicePayment)
 

@@ -120,7 +120,7 @@ func (h *AdminOpsHandler) ListPackages(c *gin.Context) {
 		items = append(items, r)
 	}
 
-	c.JSON(http.StatusOK, gin.H{"packages": items})
+	c.JSON(http.StatusOK, gin.H{"packages": items, "items": items})
 }
 
 func (h *AdminOpsHandler) CreatePackage(c *gin.Context) {
@@ -274,9 +274,11 @@ func (h *AdminOpsHandler) ListShopping(c *gin.Context) {
 
 	rows, err := h.db.Query(ctx, `
 		SELECT sr.id::text, sr.order_no, sr.created_at, u.name, u.suite_no, sr.product_name,
-		       sr.qty, sr.status, sr.item_price_usd, sr.margin_usd, sr.total_quote_usd
+		       sr.product_url, sr.qty, sr.status, sr.item_price_usd, sr.margin_usd, sr.total_quote_usd,
+		       sr.mapped_package_id::text, p.package_no, sr.item_status
 		FROM shopping_requests sr
 		JOIN users u ON u.id = sr.user_id
+		LEFT JOIN packages p ON p.id = sr.mapped_package_id
 		WHERE sr.deleted_at IS NULL
 		ORDER BY sr.created_at DESC
 		LIMIT $1 OFFSET $2
@@ -288,30 +290,35 @@ func (h *AdminOpsHandler) ListShopping(c *gin.Context) {
 	defer rows.Close()
 
 	type rowDTO struct {
-		ID            string    `json:"id"`
-		OrderNo       string    `json:"orderNo"`
-		RequestedAt   time.Time `json:"requestedAt"`
-		CustomerName  string    `json:"customerName"`
-		SuiteNo       string    `json:"suiteNo"`
-		ProductName   string    `json:"productName"`
-		Qty           int       `json:"qty"`
-		Status        string    `json:"status"`
-		ItemPriceUsd  *float64  `json:"itemPriceUsd,omitempty"`
-		MarginUsd     *float64  `json:"marginUsd,omitempty"`
-		TotalQuoteUsd *float64  `json:"totalQuoteUsd,omitempty"`
+		ID              string    `json:"id"`
+		OrderNo         string    `json:"orderNo"`
+		RequestedAt     time.Time `json:"requestedAt"`
+		CustomerName    string    `json:"customerName"`
+		SuiteNo         string    `json:"suiteNo"`
+		ProductName     string    `json:"productName"`
+		ProductUrl      string    `json:"productUrl"`
+		Qty             int       `json:"qty"`
+		Status          string    `json:"status"`
+		ItemPriceUsd    *float64  `json:"itemPriceUsd,omitempty"`
+		MarginUsd       *float64  `json:"marginUsd,omitempty"`
+		TotalQuoteUsd   *float64  `json:"totalQuoteUsd,omitempty"`
+		MappedPackageId *string   `json:"mappedPackageId,omitempty"`
+		MappedPackageNo *string   `json:"mappedPackageNo,omitempty"`
+		ItemStatus      string    `json:"itemStatus"`
 	}
 	items := []rowDTO{}
 	for rows.Next() {
 		var r rowDTO
 		if err := rows.Scan(&r.ID, &r.OrderNo, &r.RequestedAt, &r.CustomerName, &r.SuiteNo,
-			&r.ProductName, &r.Qty, &r.Status, &r.ItemPriceUsd, &r.MarginUsd, &r.TotalQuoteUsd); err != nil {
+			&r.ProductName, &r.ProductUrl, &r.Qty, &r.Status, &r.ItemPriceUsd, &r.MarginUsd, &r.TotalQuoteUsd,
+			&r.MappedPackageId, &r.MappedPackageNo, &r.ItemStatus); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "scan error"})
 			return
 		}
 		items = append(items, r)
 	}
 
-	c.JSON(http.StatusOK, gin.H{"requests": items})
+	c.JSON(http.StatusOK, gin.H{"requests": items, "items": items})
 }
 
 // SendQuotation allows both ADMIN (POST) and SUPER_ADMIN to quote an Assisted Shopping request.
@@ -683,4 +690,163 @@ func (h *AdminOpsHandler) ExportReportCSV(c *gin.Context) {
 	c.Header("Content-Type", "text/csv")
 	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%s-report.csv", reportType))
 	c.Data(http.StatusOK, "text/csv", buf.Bytes())
+}
+
+// FindPackageByTracking locates an active warehouse package by local tracking number or package_no.
+func (h *AdminOpsHandler) FindPackageByTracking(c *gin.Context) {
+	tracking := strings.TrimSpace(c.Param("tracking"))
+	if tracking == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "tracking number is required"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	var pkg struct {
+		ID           string `json:"id"`
+		PackageNo    string `json:"packageNo"`
+		TrackingNo   string `json:"trackingNo"`
+		CustomerName string `json:"customerName"`
+		SuiteNo      string `json:"suiteNo"`
+		Rack         string `json:"rack"`
+		Status       string `json:"status"`
+	}
+	err := h.db.QueryRow(ctx, `
+		SELECT p.id::text, p.package_no, p.local_tracking_no, u.name, u.suite_no, COALESCE(r.code, '-'), p.status
+		FROM packages p
+		JOIN users u ON u.id = p.user_id
+		LEFT JOIN racks r ON r.id = p.rack_id
+		WHERE p.deleted_at IS NULL
+		  AND (LOWER(p.local_tracking_no) = LOWER($1) OR LOWER(p.package_no) = LOWER($1))
+		LIMIT 1
+	`, tracking).Scan(&pkg.ID, &pkg.PackageNo, &pkg.TrackingNo, &pkg.CustomerName, &pkg.SuiteNo, &pkg.Rack, &pkg.Status)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "package not found"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"package": pkg})
+}
+
+// GetPackageDetail returns a single warehouse package along with its mapped package_items.
+func (h *AdminOpsHandler) GetPackageDetail(c *gin.Context) {
+	id := c.Param("id")
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	var pkg struct {
+		ID                  string    `json:"id"`
+		PackageNo           string    `json:"packageNo"`
+		Rack                string    `json:"rack"`
+		TrackingNo          string    `json:"trackingNo"`
+		CourierLocal        string    `json:"courierLocal"`
+		CustomerName        string    `json:"customerName"`
+		SuiteNo             string    `json:"suiteNo"`
+		ReceivedAt          time.Time `json:"receivedAt"`
+		WeightKg            float64   `json:"weightKg"`
+		VolWeightKg         float64   `json:"volWeightKg"`
+		InvoiceVerifyStatus string    `json:"invoiceVerifyStatus"`
+		Status              string    `json:"status"`
+	}
+	err := h.db.QueryRow(ctx, `
+		SELECT p.id::text, p.package_no, COALESCE(r.code, '-'), p.local_tracking_no, p.courier_local,
+		       u.name, u.suite_no, p.received_at, p.actual_weight_kg, p.vol_weight_kg,
+		       p.invoice_verify_status, p.status
+		FROM packages p
+		JOIN users u ON u.id = p.user_id
+		LEFT JOIN racks r ON r.id = p.rack_id
+		WHERE p.id = $1::uuid AND p.deleted_at IS NULL
+	`, id).Scan(&pkg.ID, &pkg.PackageNo, &pkg.Rack, &pkg.TrackingNo, &pkg.CourierLocal,
+		&pkg.CustomerName, &pkg.SuiteNo, &pkg.ReceivedAt, &pkg.WeightKg, &pkg.VolWeightKg, &pkg.InvoiceVerifyStatus, &pkg.Status)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "package not found"})
+		return
+	}
+
+	type itemDTO struct {
+		ID                string  `json:"id"`
+		ShoppingRequestID *string `json:"shoppingRequestId,omitempty"`
+		Name              string  `json:"name"`
+		Qty               int     `json:"qty"`
+		Amount            float64 `json:"amount"`
+	}
+	rows, err := h.db.Query(ctx, `
+		SELECT id::text, shopping_request_id::text, name, qty, unit_price_usd
+		FROM package_items
+		WHERE package_id = $1::uuid
+		ORDER BY created_at ASC
+	`, id)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	defer rows.Close()
+
+	pkgItems := []itemDTO{}
+	for rows.Next() {
+		var it itemDTO
+		if rows.Scan(&it.ID, &it.ShoppingRequestID, &it.Name, &it.Qty, &it.Amount) == nil {
+			pkgItems = append(pkgItems, it)
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{"package": pkg, "items": pkgItems})
+}
+
+// MapShoppingItems links a shopping request to a warehouse package and creates package_items.
+func (h *AdminOpsHandler) MapShoppingItems(c *gin.Context) {
+	srID := c.Param("id")
+	var req struct {
+		PackageID string `json:"packageId" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "packageId is required"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	var pkgNo string
+	if err := h.db.QueryRow(ctx, `
+		SELECT package_no FROM packages WHERE id = $1::uuid AND deleted_at IS NULL
+	`, req.PackageID).Scan(&pkgNo); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "target package not found"})
+		return
+	}
+
+	var productName string
+	var qty int
+	var itemPrice *float64
+	if err := h.db.QueryRow(ctx, `
+		UPDATE shopping_requests
+		SET mapped_package_id = $2::uuid, item_status = 'RECEIVED', status = 'IN_WAREHOUSE', updated_at = NOW()
+		WHERE id = $1::uuid AND deleted_at IS NULL
+		RETURNING product_name, qty, item_price_usd
+	`, srID, req.PackageID).Scan(&productName, &qty, &itemPrice); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "shopping request not found"})
+		return
+	}
+
+	unitPrice := 0.0
+	if itemPrice != nil && qty > 0 {
+		unitPrice = *itemPrice / float64(qty)
+	}
+
+	_, err := h.db.Exec(ctx, `
+		INSERT INTO package_items (package_id, shopping_request_id, name, qty, unit_price_usd)
+		VALUES ($1::uuid, $2::uuid, $3, $4, $5)
+		ON CONFLICT (package_id, shopping_request_id) WHERE shopping_request_id IS NOT NULL DO NOTHING
+	`, req.PackageID, srID, productName, qty, unitPrice)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed creating package item"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"ok":              true,
+		"mappedPackageId": req.PackageID,
+		"mappedPackageNo": pkgNo,
+		"itemStatus":      "RECEIVED",
+	})
 }
