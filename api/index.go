@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -40,6 +41,10 @@ func getRouter() (*gin.Engine, error) {
 
 // Handler is the Vercel Go Serverless Function entrypoint.
 func Handler(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("__debug") == "1" {
+		fmt.Fprintf(w, "Path=%q RawPath=%q RawQuery=%q RequestURI=%q", r.URL.Path, r.URL.RawPath, r.URL.RawQuery, r.RequestURI)
+		return
+	}
 	if p := r.URL.Query().Get("__path"); p != "" {
 		if !strings.HasPrefix(p, "/") {
 			p = "/" + p
