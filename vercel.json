@@ -1,6 +1,5 @@
 {
   "rewrites": [
-    { "source": "/", "destination": "/api/index.go?__path=/" },
-    { "source": "/:path*", "destination": "/api/index.go?__path=/:path*" }
+    { "source": "/((?!api/index).*)", "destination": "/api/index.go?__path=/$1" }
   ]
 }

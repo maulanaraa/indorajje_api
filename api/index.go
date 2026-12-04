@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 
@@ -46,7 +47,13 @@ func Handler(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		q.Del("__path")
 		r.URL.Path = p
+		r.URL.RawPath = ""
 		r.URL.RawQuery = q.Encode()
+	} else if r.RequestURI != "" && !strings.HasPrefix(r.RequestURI, "/api/index") {
+		if u, err := url.ParseRequestURI(r.RequestURI); err == nil {
+			r.URL.Path = u.Path
+			r.URL.RawPath = ""
+		}
 	}
 	rtr, err := getRouter()
 	if err != nil {
