@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"net/http"
+	"strings"
 	"sync"
 
 	"indoraajje-api/internal/config"
@@ -38,6 +39,15 @@ func getRouter() (*gin.Engine, error) {
 
 // Handler is the Vercel Go Serverless Function entrypoint.
 func Handler(w http.ResponseWriter, r *http.Request) {
+	if p := r.URL.Query().Get("__path"); p != "" {
+		if !strings.HasPrefix(p, "/") {
+			p = "/" + p
+		}
+		q := r.URL.Query()
+		q.Del("__path")
+		r.URL.Path = p
+		r.URL.RawQuery = q.Encode()
+	}
 	rtr, err := getRouter()
 	if err != nil {
 		http.Error(w, "database connection failed", http.StatusServiceUnavailable)
