@@ -28,6 +28,9 @@ type Config struct {
 	R2AccessKeyID          string
 	R2SecretAccessKey      string
 	R2BucketName           string
+	SupabaseURL            string
+	SupabaseSecretKey      string
+	SupabaseBucket         string
 	DHLAPIKey              string
 	Track17APIKey          string
 }
@@ -71,6 +74,9 @@ func Load() Config {
 		R2AccessKeyID:          os.Getenv("R2_ACCESS_KEY_ID"),
 		R2SecretAccessKey:      os.Getenv("R2_SECRET_ACCESS_KEY"),
 		R2BucketName:           getEnv("R2_BUCKET_NAME", "indoraajje-private"),
+		SupabaseURL:            strings.TrimRight(os.Getenv("SUPABASE_URL"), "/"),
+		SupabaseSecretKey:      os.Getenv("SUPABASE_SECRET_KEY"),
+		SupabaseBucket:         getEnv("SUPABASE_STORAGE_BUCKET", "indoraajje-private"),
 		DHLAPIKey:              os.Getenv("DHL_API_KEY"),
 		Track17APIKey:          os.Getenv("TRACK17_API_KEY"),
 	}

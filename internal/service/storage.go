@@ -1,10 +1,14 @@
 package service
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"sort"
 	"strings"
@@ -93,4 +97,90 @@ func hmacSHA256(key []byte, data string) []byte {
 	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte(data))
 	return mac.Sum(nil)
+}
+
+// SupabaseStorageService creates signed upload & download URLs against a private Supabase Storage bucket.
+type SupabaseStorageService struct {
+	baseURL   string
+	secretKey string
+	bucket    string
+	client    *http.Client
+}
+
+func NewSupabaseStorageService(baseURL, secretKey, bucket string) *SupabaseStorageService {
+	return &SupabaseStorageService{
+		baseURL:   strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		secretKey: strings.TrimSpace(secretKey),
+		bucket:    strings.TrimSpace(bucket),
+		client:    &http.Client{Timeout: 8 * time.Second},
+	}
+}
+
+func (s *SupabaseStorageService) IsConfigured() bool {
+	return s.baseURL != "" && s.secretKey != "" && s.bucket != ""
+}
+
+func (s *SupabaseStorageService) PresignUploadURL(objectKey string) (string, error) {
+	endpoint := fmt.Sprintf("%s/storage/v1/object/upload/sign/%s/%s", s.baseURL, s.bucket, strings.TrimLeft(objectKey, "/"))
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader([]byte(`{}`)))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("apikey", s.secretKey)
+	req.Header.Set("Authorization", "Bearer "+s.secretKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("supabase sign upload failed (%d): %s", resp.StatusCode, string(body))
+	}
+	var parsed struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil || parsed.URL == "" {
+		return "", fmt.Errorf("invalid supabase sign upload response")
+	}
+	if strings.HasPrefix(parsed.URL, "http") {
+		return parsed.URL, nil
+	}
+	return s.baseURL + "/storage/v1" + parsed.URL, nil
+}
+
+func (s *SupabaseStorageService) PresignViewURL(objectKey string, expires time.Duration) (string, error) {
+	endpoint := fmt.Sprintf("%s/storage/v1/object/sign/%s/%s", s.baseURL, s.bucket, strings.TrimLeft(objectKey, "/"))
+	payload := fmt.Sprintf(`{"expiresIn":%d}`, int(expires.Seconds()))
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader([]byte(payload)))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("apikey", s.secretKey)
+	req.Header.Set("Authorization", "Bearer "+s.secretKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("supabase sign view failed (%d): %s", resp.StatusCode, string(body))
+	}
+	var parsed struct {
+		SignedURL string `json:"signedURL"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil || parsed.SignedURL == "" {
+		return "", fmt.Errorf("invalid supabase sign view response")
+	}
+	if strings.HasPrefix(parsed.SignedURL, "http") {
+		return parsed.SignedURL, nil
+	}
+	return s.baseURL + "/storage/v1" + parsed.SignedURL, nil
 }

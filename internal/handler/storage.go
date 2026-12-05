@@ -13,11 +13,12 @@ import (
 )
 
 type StorageHandler struct {
-	r2 *service.R2StorageService
+	r2   *service.R2StorageService
+	supa *service.SupabaseStorageService
 }
 
-func NewStorageHandler(r2 *service.R2StorageService) *StorageHandler {
-	return &StorageHandler{r2: r2}
+func NewStorageHandler(r2 *service.R2StorageService, supa *service.SupabaseStorageService) *StorageHandler {
+	return &StorageHandler{r2: r2, supa: supa}
 }
 
 func (h *StorageHandler) PresignUpload(c *gin.Context) {
@@ -58,6 +59,20 @@ func (h *StorageHandler) PresignUpload(c *gin.Context) {
 	randSuffix, _ := randomHex(6)
 	objectKey := fmt.Sprintf("%s/%s/%d-%s%s", strings.ToLower(req.Purpose), userID, time.Now().UTC().Unix(), randSuffix, ext)
 
+	if h.supa != nil && h.supa.IsConfigured() {
+		uploadURL, err := h.supa.PresignUploadURL(objectKey)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate supabase signed upload url"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"objectKey": objectKey,
+			"uploadUrl": uploadURL,
+			"expiresIn": 7200,
+		})
+		return
+	}
+
 	if !h.r2.IsConfigured() {
 		c.JSON(http.StatusOK, gin.H{
 			"objectKey": objectKey,
@@ -93,6 +108,16 @@ func (h *StorageHandler) PresignView(c *gin.Context) {
 	// Anti-IDOR: customers may only view objects under their own userID prefix
 	if role == "CUSTOMER" && !strings.Contains(objectKey, "/"+userID+"/") {
 		c.JSON(http.StatusForbidden, gin.H{"error": "forbidden"})
+		return
+	}
+
+	if h.supa != nil && h.supa.IsConfigured() {
+		viewURL, err := h.supa.PresignViewURL(objectKey, 5*time.Minute)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate supabase signed view url"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"objectKey": objectKey, "viewUrl": viewURL, "expiresIn": 300})
 		return
 	}
 
