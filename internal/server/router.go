@@ -152,6 +152,7 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 			adminGroup.GET("/vendors", adminWiring.ListVendors)
 			adminGroup.POST("/vendors", adminWiring.CreateVendor)
 			adminGroup.GET("/exports", adminWiring.ListExports)
+			adminGroup.GET("/exports/manifest", adminWiring.ExportRedboxManifestCSV)
 			adminGroup.POST("/exports", adminWiring.CreateExport)
 			adminGroup.POST("/exports/:id/departed", adminWiring.MarkExportDeparted)
 			adminGroup.GET("/pickups", adminWiring.ListPickups)

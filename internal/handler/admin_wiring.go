@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"bytes"
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -691,4 +693,133 @@ func (h *AdminWiringHandler) UpdateCurrencyRates(c *gin.Context) {
 		"idrPerUsd": req.IdrPerUsd,
 		"mvrPerUsd": req.MvrPerUsd,
 	})
+}
+
+func (h *AdminWiringHandler) ExportRedboxManifestCSV(c *gin.Context) {
+	courier := strings.ToUpper(strings.TrimSpace(c.Query("courier")))
+	status := strings.ToUpper(strings.TrimSpace(c.Query("status")))
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+
+	rows, err := h.db.Query(ctx, `
+		SELECT
+			COALESCE(NULLIF(s.courier_awb, ''), s.tracking_code) AS reference_no,
+			'Air' AS medium,
+			COALESCE(
+				NULLIF(UPPER(STRING_AGG(DISTINCT NULLIF(pi_agg.content, ''), ', ')), ''),
+				NULLIF(UPPER(STRING_AGG(DISTINCT NULLIF(p.description, ''), ', ')), ''),
+				'GENERAL GOODS'
+			) AS content,
+			GREATEST(COALESCE(NULLIF(SUM(pi_agg.qty), 0), COUNT(sp.package_id), 1), 1)::int AS quantity,
+			COALESCE(NULLIF(SUM(pi_agg.amount), 0), SUM(p.declared_value_usd), 0)::float8 AS amount,
+			'Usd' AS currency_id,
+			COALESCE(MAX(p.length_cm), 0)::float8 AS length_cm,
+			COALESCE(MAX(p.width_cm), 0)::float8 AS width_cm,
+			COALESCE(MAX(p.height_cm), 0)::float8 AS height_cm,
+			s.total_weight_kg::float8 AS weight_kg,
+			CASE WHEN UPPER(s.courier) = 'REDBOX' THEN 'Redbox Indonesia' ELSE s.courier END AS partner,
+			u.suite_no AS receiver_identifier,
+			'Individual' AS receiver_type,
+			u.name AS receiver_full_name,
+			CASE
+				WHEN LOWER(a.country) LIKE '%maldives%' THEN 'mv'
+				WHEN LOWER(a.country) LIKE '%indonesia%' THEN 'id'
+				ELSE LOWER(LEFT(a.country, 2))
+			END AS receiver_contact_country_code,
+			u.phone AS receiver_contact_number,
+			a.city AS receiver_location,
+			a.address_line AS receiver_address_name,
+			a.postal_code AS receiver_postal_code
+		FROM shipments s
+		JOIN users u ON u.id = s.user_id
+		JOIN customer_addresses a ON a.id = s.address_id
+		LEFT JOIN shipment_packages sp ON sp.shipment_id = s.id
+		LEFT JOIN packages p ON p.id = sp.package_id AND p.deleted_at IS NULL
+		LEFT JOIN LATERAL (
+			SELECT
+				STRING_AGG(DISTINCT NULLIF(pi.name, ''), ', ') AS content,
+				COALESCE(SUM(pi.qty), 0) AS qty,
+				COALESCE(SUM(pi.qty * pi.unit_price_usd), 0) AS amount
+			FROM package_items pi
+			WHERE pi.package_id = p.id
+		) pi_agg ON TRUE
+		WHERE s.deleted_at IS NULL
+		  AND ($1 = '' OR UPPER(s.courier) = $1)
+		  AND ($2 = '' OR UPPER(s.status) = $2)
+		GROUP BY s.id, u.suite_no, u.name, u.phone, a.country, a.city, a.address_line, a.postal_code
+		ORDER BY s.created_at DESC
+		LIMIT 500
+	`, courier, status)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed generating manifest"})
+		return
+	}
+	defer rows.Close()
+
+	var buf bytes.Buffer
+	w := csv.NewWriter(&buf)
+	_ = w.Write([]string{
+		"reference_no",
+		"medium",
+		"content",
+		"quantity",
+		"amount",
+		"currency_id",
+		"length",
+		"width",
+		"height",
+		"weight",
+		"partner",
+		"receiver_identifier",
+		"receiver_type",
+		"receiver_full_name",
+		"receiver_contact_country_code",
+		"receiver_contact_number",
+		"receiver_location",
+		"receiver_address_name",
+		"receiver_postal_code",
+	})
+
+	for rows.Next() {
+		var (
+			refNo, medium, content, currencyID, partner string
+			recvID, recvType, recvName, recvCC, recvPhone, recvLoc, recvAddr, recvPost string
+			qty int
+			amount, lengthCm, widthCm, heightCm, weightKg float64
+		)
+		if err := rows.Scan(
+			&refNo, &medium, &content, &qty, &amount, &currencyID,
+			&lengthCm, &widthCm, &heightCm, &weightKg, &partner,
+			&recvID, &recvType, &recvName, &recvCC, &recvPhone, &recvLoc, &recvAddr, &recvPost,
+		); err != nil {
+			continue
+		}
+		_ = w.Write([]string{
+			refNo,
+			medium,
+			content,
+			fmt.Sprintf("%d", qty),
+			fmt.Sprintf("%.2f", amount),
+			currencyID,
+			fmt.Sprintf("%.2f", lengthCm),
+			fmt.Sprintf("%.2f", widthCm),
+			fmt.Sprintf("%.2f", heightCm),
+			fmt.Sprintf("%.2f", weightKg),
+			partner,
+			recvID,
+			recvType,
+			recvName,
+			recvCC,
+			recvPhone,
+			recvLoc,
+			recvAddr,
+			recvPost,
+		})
+	}
+	w.Flush()
+
+	c.Header("Content-Type", "text/csv; charset=utf-8")
+	c.Header("Content-Disposition", `attachment; filename="redbox-manifest.csv"`)
+	c.Data(http.StatusOK, "text/csv; charset=utf-8", buf.Bytes())
 }
