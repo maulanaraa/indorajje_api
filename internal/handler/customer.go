@@ -28,9 +28,13 @@ func NewCustomerHandler(db *pgxpool.Pool) *CustomerHandler {
 }
 
 func lockCurrenciesFromUsd(usd float64) (idr, usdRounded, mvr float64) {
+	return lockCurrenciesFromUsdWithRates(usd, idrPerUsd, mvrPerUsd)
+}
+
+func lockCurrenciesFromUsdWithRates(usd, idrRate, mvrRate float64) (idr, usdRounded, mvr float64) {
 	usdRounded = math.Round(usd*100) / 100
-	idr = math.Round(usdRounded * idrPerUsd)
-	mvr = math.Round(usdRounded*mvrPerUsd*100) / 100
+	idr = math.Round(usdRounded * idrRate)
+	mvr = math.Round(usdRounded*mvrRate*100) / 100
 	return idr, usdRounded, mvr
 }
 
@@ -282,7 +286,8 @@ func (h *CustomerHandler) ApproveAssistedQuote(c *gin.Context) {
 		return
 	}
 	invoiceNo := fmt.Sprintf("INV-%s-%03d", time.Now().UTC().Format("0601"), invSeq)
-	amountIdr, amountUsd, amountMvr := lockCurrenciesFromUsd(*totalUsd)
+	idrRate, mvrRate := loadActiveCurrencyRates(ctx, h.db)
+	amountIdr, amountUsd, amountMvr := lockCurrenciesFromUsdWithRates(*totalUsd, idrRate, mvrRate)
 
 	var idemPtr *string
 	if idemKey != "" {
@@ -554,7 +559,8 @@ func (h *CustomerHandler) CheckoutShipment(c *gin.Context) {
 	shipmentNo := fmt.Sprintf("SHP-%s-%03d", now.Format("0601"), shpSeq)
 	trackingCode := fmt.Sprintf("RB-%d", 98000+shpSeq)
 	invoiceNo := fmt.Sprintf("INV-%s-%03d", now.Format("0601"), invSeq)
-	amountIdr, amountUsd, amountMvr := lockCurrenciesFromUsd(req.ShippingFeeUsd)
+	idrRate, mvrRate := loadActiveCurrencyRates(ctx, h.db)
+	amountIdr, amountUsd, amountMvr := lockCurrenciesFromUsdWithRates(req.ShippingFeeUsd, idrRate, mvrRate)
 
 	var idemPtr *string
 	if idemKey != "" {
