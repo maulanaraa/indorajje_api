@@ -136,6 +136,8 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 			adminGroup.POST("/shipments/:id/events", adminOps.AddTrackingEvent)
 
 			adminGroup.GET("/customers", adminOps.ListCustomers)
+			adminGroup.POST("/customers", adminOps.CreateCustomer)
+			adminGroup.POST("/customers/:id/addresses", adminOps.AddCustomerAddress)
 			adminGroup.GET("/racks", adminOps.ListRacks)
 			adminGroup.POST("/racks", adminOps.CreateRack)
 			adminGroup.GET("/tariffs", adminWiring.ListTariffs)

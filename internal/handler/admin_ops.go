@@ -16,7 +16,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/crypto/bcrypt"
 )
 
 type AdminOpsHandler struct {
@@ -538,10 +540,12 @@ func (h *AdminOpsHandler) ListCustomers(c *gin.Context) {
 	defer cancel()
 
 	rows, err := h.db.Query(ctx, `
-		SELECT id::text, suite_no, name, email, phone, verified, active, created_at
-		FROM users
-		WHERE role = 'CUSTOMER' AND deleted_at IS NULL
-		ORDER BY created_at DESC
+		SELECT u.id::text, u.suite_no, u.name, u.email, u.phone, u.verified, u.active, u.created_at,
+		       COALESCE((SELECT country FROM customer_addresses WHERE user_id = u.id ORDER BY is_default DESC, created_at DESC LIMIT 1), 'Maldives') AS country,
+		       COALESCE(ARRAY(SELECT address_line || ', ' || country FROM customer_addresses WHERE user_id = u.id ORDER BY is_default DESC, created_at DESC), ARRAY[]::text[]) AS addresses
+		FROM users u
+		WHERE u.role = 'CUSTOMER' AND u.deleted_at IS NULL
+		ORDER BY u.created_at DESC
 		LIMIT $1 OFFSET $2
 	`, limit, offset)
 	if err != nil {
@@ -556,6 +560,8 @@ func (h *AdminOpsHandler) ListCustomers(c *gin.Context) {
 		Name      string    `json:"name"`
 		Email     string    `json:"email"`
 		Phone     string    `json:"phone"`
+		Country   string    `json:"country"`
+		Addresses []string  `json:"addresses"`
 		Verified  bool      `json:"verified"`
 		Active    bool      `json:"active"`
 		CreatedAt time.Time `json:"createdAt"`
@@ -563,7 +569,7 @@ func (h *AdminOpsHandler) ListCustomers(c *gin.Context) {
 	items := []custDTO{}
 	for rows.Next() {
 		var u custDTO
-		if err := rows.Scan(&u.ID, &u.SuiteNo, &u.Name, &u.Email, &u.Phone, &u.Verified, &u.Active, &u.CreatedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.SuiteNo, &u.Name, &u.Email, &u.Phone, &u.Verified, &u.Active, &u.CreatedAt, &u.Country, &u.Addresses); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "scan error"})
 			return
 		}
@@ -571,6 +577,148 @@ func (h *AdminOpsHandler) ListCustomers(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"customers": items})
+}
+
+func (h *AdminOpsHandler) CreateCustomer(c *gin.Context) {
+	var body struct {
+		Name        string `json:"name" binding:"required,min=2,max=100"`
+		Email       string `json:"email" binding:"required,email"`
+		Phone       string `json:"phone"`
+		Password    string `json:"password"`
+		Country     string `json:"country"`
+		AddressLine string `json:"addressLine"`
+		Verified    *bool  `json:"verified"`
+		Active      *bool  `json:"active"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid customer payload"})
+		return
+	}
+
+	pw := strings.TrimSpace(body.Password)
+	if pw == "" {
+		pw = "ChangeMe123!"
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to hash password"})
+		return
+	}
+
+	country := strings.TrimSpace(body.Country)
+	if country == "" {
+		country = "Maldives"
+	}
+	verified := true
+	if body.Verified != nil {
+		verified = *body.Verified
+	}
+	active := true
+	if body.Active != nil {
+		active = *body.Active
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)
+	defer cancel()
+
+	tx, err := h.db.Begin(ctx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	defer tx.Rollback(ctx)
+
+	var seqVal int64
+	if err := tx.QueryRow(ctx, `SELECT nextval('suite_no_seq')`).Scan(&seqVal); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to allocate suite id"})
+		return
+	}
+	suiteNo := fmt.Sprintf("RB-%d", seqVal)
+	email := strings.ToLower(strings.TrimSpace(body.Email))
+
+	var id string
+	err = tx.QueryRow(ctx, `
+		INSERT INTO users (suite_no, name, email, phone, password_hash, auth_provider, role, verified, active)
+		VALUES ($1, $2, $3, $4, $5, 'LOCAL', 'CUSTOMER', $6, $7)
+		RETURNING id::text
+	`, suiteNo, strings.TrimSpace(body.Name), email, strings.TrimSpace(body.Phone), string(hash), verified, active).Scan(&id)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			c.JSON(http.StatusConflict, gin.H{"error": "email already exists"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create customer"})
+		return
+	}
+
+	addrLine := strings.TrimSpace(body.AddressLine)
+	if addrLine == "" {
+		addrLine = "Main Address"
+	}
+	_, _ = tx.Exec(ctx, `
+		INSERT INTO customer_addresses (user_id, label, country, city, address_line, is_default)
+		VALUES ($1, 'Main Address', $2, '', $3, TRUE)
+	`, id, country, addrLine)
+
+	if err := tx.Commit(ctx); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+
+	c.JSON(http.StatusCreated, gin.H{
+		"customer": gin.H{
+			"id":        id,
+			"suiteNo":   suiteNo,
+			"name":      strings.TrimSpace(body.Name),
+			"email":     email,
+			"phone":     strings.TrimSpace(body.Phone),
+			"country":   country,
+			"verified":  verified,
+			"active":    active,
+			"addresses": []string{fmt.Sprintf("%s, %s", addrLine, country)},
+		},
+	})
+}
+
+func (h *AdminOpsHandler) AddCustomerAddress(c *gin.Context) {
+	customerID := c.Param("id")
+	var body struct {
+		AddressLine string `json:"addressLine" binding:"required,min=3"`
+		Country     string `json:"country"`
+		Label       string `json:"label"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "addressLine is required"})
+		return
+	}
+	country := strings.TrimSpace(body.Country)
+	if country == "" {
+		country = "Maldives"
+	}
+	label := strings.TrimSpace(body.Label)
+	if label == "" {
+		label = "Additional Address"
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	var id string
+	err := h.db.QueryRow(ctx, `
+		INSERT INTO customer_addresses (user_id, label, country, city, address_line, is_default)
+		VALUES ($1, $2, $3, '', $4, FALSE)
+		RETURNING id::text
+	`, customerID, label, country, strings.TrimSpace(body.AddressLine)).Scan(&id)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to add customer address"})
+		return
+	}
+
+	c.JSON(http.StatusCreated, gin.H{
+		"id":      id,
+		"address": fmt.Sprintf("%s, %s", strings.TrimSpace(body.AddressLine), country),
+	})
 }
 
 func (h *AdminOpsHandler) ListRacks(c *gin.Context) {
