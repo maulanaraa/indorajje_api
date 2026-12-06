@@ -49,14 +49,14 @@ func MaskRecipientName(fullName string) string {
 func MapCourierStatus(raw string) string {
 	s := strings.ToUpper(raw)
 	switch {
-	case strings.Contains(s, "DELIVER"):
-		return "DELIVERED"
-	case strings.Contains(s, "OUT FOR DELIVERY") || strings.Contains(s, "WITH DELIVERY"):
-		return "OUT_FOR_DELIVERY"
-	case strings.Contains(s, "CUSTOMS") || strings.Contains(s, "CLEARANCE"):
-		return "CUSTOMS_CLEARANCE"
 	case strings.Contains(s, "HOLD") || strings.Contains(s, "EXCEPTION"):
 		return "EXCEPTION_HOLD"
+	case strings.Contains(s, "OUT FOR DELIVERY") || strings.Contains(s, "WITH DELIVERY"):
+		return "OUT_FOR_DELIVERY"
+	case strings.Contains(s, "DELIVER"):
+		return "DELIVERED"
+	case strings.Contains(s, "CUSTOMS") || strings.Contains(s, "CLEARANCE"):
+		return "CUSTOMS_CLEARANCE"
 	case strings.Contains(s, "RECEIVED") || strings.Contains(s, "PICKED UP"):
 		return "WAREHOUSE_RECEIVED"
 	default:

@@ -747,17 +747,18 @@ func (h *AdminOpsHandler) GetPackageDetail(c *gin.Context) {
 		VolWeightKg         float64   `json:"volWeightKg"`
 		InvoiceVerifyStatus string    `json:"invoiceVerifyStatus"`
 		Status              string    `json:"status"`
+		PhotoKeys           []string  `json:"photoKeys"`
 	}
 	err := h.db.QueryRow(ctx, `
 		SELECT p.id::text, p.package_no, COALESCE(r.code, '-'), p.local_tracking_no, p.courier_local,
 		       u.name, u.suite_no, p.received_at, p.actual_weight_kg, p.vol_weight_kg,
-		       p.invoice_verify_status, p.status
+		       p.invoice_verify_status, p.status, COALESCE(p.photo_keys, '[]'::jsonb)
 		FROM packages p
 		JOIN users u ON u.id = p.user_id
 		LEFT JOIN racks r ON r.id = p.rack_id
 		WHERE p.id = $1::uuid AND p.deleted_at IS NULL
 	`, id).Scan(&pkg.ID, &pkg.PackageNo, &pkg.Rack, &pkg.TrackingNo, &pkg.CourierLocal,
-		&pkg.CustomerName, &pkg.SuiteNo, &pkg.ReceivedAt, &pkg.WeightKg, &pkg.VolWeightKg, &pkg.InvoiceVerifyStatus, &pkg.Status)
+		&pkg.CustomerName, &pkg.SuiteNo, &pkg.ReceivedAt, &pkg.WeightKg, &pkg.VolWeightKg, &pkg.InvoiceVerifyStatus, &pkg.Status, &pkg.PhotoKeys)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "package not found"})
 		return
@@ -849,4 +850,255 @@ func (h *AdminOpsHandler) MapShoppingItems(c *gin.Context) {
 		"mappedPackageNo": pkgNo,
 		"itemStatus":      "RECEIVED",
 	})
+}
+
+func (h *AdminOpsHandler) GetShipmentDetail(c *gin.Context) {
+	shipmentID := c.Param("id")
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	var sh struct {
+		ID            string    `json:"id"`
+		ShipmentNo    string    `json:"shipmentNo"`
+		TrackingCode  string    `json:"trackingCode"`
+		Courier       string    `json:"courier"`
+		CourierAwb    string    `json:"courierAwb"`
+		ToCountry     string    `json:"toCountry"`
+		TotalWeightKg float64   `json:"totalWeightKg"`
+		ShippingFee   float64   `json:"shippingFeeUsd"`
+		Status        string    `json:"status"`
+		Payment       string    `json:"payment"`
+		Locked        bool      `json:"locked"`
+		CreatedAt     time.Time `json:"createdAt"`
+		InvoiceID     string    `json:"invoiceId"`
+		InvoiceNo     string    `json:"invoiceNo"`
+		PhotoKeys     []string  `json:"photoKeys"`
+	}
+	var billTo struct {
+		Company     string `json:"company"`
+		Name        string `json:"name"`
+		Email       string `json:"email"`
+		Phone       string `json:"phone"`
+		SuiteNo     string `json:"suiteNo"`
+		AddressLine string `json:"addressLine"`
+		City        string `json:"city"`
+		PostalCode  string `json:"postalCode"`
+		Country     string `json:"country"`
+	}
+
+	err := h.db.QueryRow(ctx, `
+		SELECT s.id::text, s.shipment_no, s.tracking_code, s.courier, s.courier_awb,
+		       s.to_country, s.total_weight_kg, s.shipping_fee_usd, s.status,
+		       s.payment_status, s.locked, s.created_at,
+		       COALESCE(i.id::text, ''), COALESCE(i.invoice_no, ''), COALESCE(s.photo_keys, '[]'::jsonb),
+		       u.name, u.email, u.phone, u.suite_no,
+		       a.address_line, a.city, a.postal_code, a.country
+		FROM shipments s
+		JOIN users u ON u.id = s.user_id
+		JOIN customer_addresses a ON a.id = s.address_id
+		LEFT JOIN invoices i ON i.shipment_id = s.id
+		WHERE (s.id::text = $1 OR LOWER(s.shipment_no) = LOWER($1))
+		  AND s.deleted_at IS NULL
+		LIMIT 1
+	`, shipmentID).Scan(
+		&sh.ID, &sh.ShipmentNo, &sh.TrackingCode, &sh.Courier, &sh.CourierAwb,
+		&sh.ToCountry, &sh.TotalWeightKg, &sh.ShippingFee, &sh.Status,
+		&sh.Payment, &sh.Locked, &sh.CreatedAt,
+		&sh.InvoiceID, &sh.InvoiceNo, &sh.PhotoKeys,
+		&billTo.Name, &billTo.Email, &billTo.Phone, &billTo.SuiteNo,
+		&billTo.AddressLine, &billTo.City, &billTo.PostalCode, &billTo.Country,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "shipment not found"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+
+	type pkgDTO struct {
+		ID               string  `json:"id"`
+		PackageNo        string  `json:"packageNo"`
+		TrackingNo       string  `json:"trackingNo"`
+		Courier          string  `json:"courier"`
+		ActualWeightKg   float64 `json:"actualWeightKg"`
+		VolWeightKg      float64 `json:"volWeightKg"`
+		DeclaredValueUsd float64 `json:"declaredValueUsd"`
+		Description      string  `json:"description"`
+		RackCode         string  `json:"rackCode"`
+	}
+	pkgRows, err := h.db.Query(ctx, `
+		SELECT p.id::text, p.package_no, p.tracking_no, p.courier,
+		       p.actual_weight_kg, p.vol_weight_kg, p.declared_value_usd,
+		       p.description, COALESCE(r.code, '-')
+		FROM shipment_packages sp
+		JOIN packages p ON p.id = sp.package_id
+		LEFT JOIN racks r ON r.id = p.rack_id
+		WHERE sp.shipment_id = $1::uuid AND p.deleted_at IS NULL
+		ORDER BY p.package_no ASC
+	`, sh.ID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed loading shipment packages"})
+		return
+	}
+	defer pkgRows.Close()
+
+	packages := []pkgDTO{}
+	pkgByID := map[string]pkgDTO{}
+	for pkgRows.Next() {
+		var p pkgDTO
+		if err := pkgRows.Scan(&p.ID, &p.PackageNo, &p.TrackingNo, &p.Courier,
+			&p.ActualWeightKg, &p.VolWeightKg, &p.DeclaredValueUsd, &p.Description, &p.RackCode); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "scan error"})
+			return
+		}
+		packages = append(packages, p)
+		pkgByID[p.ID] = p
+	}
+
+	type invoiceItemDTO struct {
+		PackageID       string  `json:"packageId"`
+		PackageNo       string  `json:"packageNo"`
+		PackageWeightKg float64 `json:"packageWeightKg"`
+		Name            string  `json:"name"`
+		Detail          string  `json:"detail"`
+		Brand           string  `json:"brand"`
+		Qty             int     `json:"qty"`
+		Unit            string  `json:"unit"`
+		UnitPriceUsd    float64 `json:"unitPriceUsd"`
+		TotalAmountUsd  float64 `json:"totalAmountUsd"`
+	}
+	itemRows, err := h.db.Query(ctx, `
+		SELECT pi.package_id::text, p.package_no, p.actual_weight_kg,
+		       pi.name, pi.detail, pi.brand, pi.qty, pi.unit, pi.unit_price_usd
+		FROM shipment_packages sp
+		JOIN packages p ON p.id = sp.package_id
+		JOIN package_items pi ON pi.package_id = p.id
+		WHERE sp.shipment_id = $1::uuid AND p.deleted_at IS NULL
+		ORDER BY p.package_no ASC, pi.created_at ASC
+	`, sh.ID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed loading invoice items"})
+		return
+	}
+	defer itemRows.Close()
+
+	items := []invoiceItemDTO{}
+	hasItemsForPkg := map[string]bool{}
+	for itemRows.Next() {
+		var it invoiceItemDTO
+		if err := itemRows.Scan(&it.PackageID, &it.PackageNo, &it.PackageWeightKg,
+			&it.Name, &it.Detail, &it.Brand, &it.Qty, &it.Unit, &it.UnitPriceUsd); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "scan error"})
+			return
+		}
+		it.TotalAmountUsd = float64(it.Qty) * it.UnitPriceUsd
+		items = append(items, it)
+		hasItemsForPkg[it.PackageID] = true
+	}
+
+	// Fallback row for packages without mapped package_items (e.g. Self Shopping)
+	for _, p := range packages {
+		if hasItemsForPkg[p.ID] {
+			continue
+		}
+		desc := strings.TrimSpace(p.Description)
+		if desc == "" {
+			desc = "Personal Package (" + p.PackageNo + ")"
+		}
+		items = append(items, invoiceItemDTO{
+			PackageID:       p.ID,
+			PackageNo:       p.PackageNo,
+			PackageWeightKg: p.ActualWeightKg,
+			Name:            desc,
+			Detail:          "-",
+			Brand:           "-",
+			Qty:             1,
+			Unit:            "PCS",
+			UnitPriceUsd:    p.DeclaredValueUsd,
+			TotalAmountUsd:  p.DeclaredValueUsd,
+		})
+	}
+
+	type eventDTO struct {
+		ID           string    `json:"id"`
+		TimestampUtc time.Time `json:"timestampUtc"`
+		Location     string    `json:"location"`
+		Status       string    `json:"status"`
+		Description  string    `json:"description"`
+	}
+	evRows, err := h.db.Query(ctx, `
+		SELECT id::text, timestamp_utc, location, status, description
+		FROM tracking_events
+		WHERE shipment_id = $1::uuid
+		ORDER BY timestamp_utc DESC
+	`, sh.ID)
+	events := []eventDTO{}
+	if err == nil {
+		defer evRows.Close()
+		for evRows.Next() {
+			var ev eventDTO
+			if sErr := evRows.Scan(&ev.ID, &ev.TimestampUtc, &ev.Location, &ev.Status, &ev.Description); sErr == nil {
+				events = append(events, ev)
+			}
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"shipment": sh,
+		"billTo":   billTo,
+		"packages": packages,
+		"items":    items,
+		"events":   events,
+	})
+}
+
+func (h *AdminOpsHandler) AddPackagePhoto(c *gin.Context) {
+	h.appendPhotoKey(c, "packages")
+}
+
+func (h *AdminOpsHandler) AddShipmentPhoto(c *gin.Context) {
+	h.appendPhotoKey(c, "shipments")
+}
+
+func (h *AdminOpsHandler) appendPhotoKey(c *gin.Context, table string) {
+	if table != "packages" && table != "shipments" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid target"})
+		return
+	}
+	id := c.Param("id")
+	var req struct {
+		ObjectKey string `json:"objectKey" binding:"required,min=5,max=300"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "objectKey is required"})
+		return
+	}
+	objectKey := strings.TrimSpace(req.ObjectKey)
+	if !strings.HasPrefix(objectKey, "package_photo/") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid photo objectKey"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	var photoKeys []string
+	query := fmt.Sprintf(`
+		UPDATE %s
+		SET photo_keys = COALESCE(photo_keys, '[]'::jsonb) || jsonb_build_array($2::text)
+		WHERE id = $1::uuid AND deleted_at IS NULL
+		RETURNING photo_keys
+	`, table)
+	if err := h.db.QueryRow(ctx, query, id, objectKey).Scan(&photoKeys); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "record not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed saving photo"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"photoKeys": photoKeys})
 }

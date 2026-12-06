@@ -69,6 +69,7 @@ func (h *PublicHandler) ListRates(c *gin.Context) {
 		items = append(items, r)
 	}
 
+	c.Header("Cache-Control", "public, s-maxage=300, stale-while-revalidate=600")
 	c.JSON(http.StatusOK, gin.H{"rates": items})
 }
 

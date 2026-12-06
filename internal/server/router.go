@@ -113,6 +113,7 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 			adminGroup.GET("/packages/by-tracking/:tracking", adminOps.FindPackageByTracking)
 			adminGroup.GET("/packages/:id", adminOps.GetPackageDetail)
 			adminGroup.POST("/packages", adminOps.CreatePackage)
+			adminGroup.POST("/packages/:id/photos", adminOps.AddPackagePhoto)
 			adminGroup.POST("/packages/:id/verify-invoice", adminOps.VerifyPackageInvoice)
 			adminGroup.DELETE("/packages/:id", adminOps.DeletePackage)
 
@@ -123,6 +124,8 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 			adminGroup.POST("/invoices/:id/approve", adminOps.ApproveInvoicePayment)
 
 			adminGroup.GET("/shipments", adminOps.ListShipments)
+			adminGroup.GET("/shipments/:id", adminOps.GetShipmentDetail)
+			adminGroup.POST("/shipments/:id/photos", adminOps.AddShipmentPhoto)
 			adminGroup.POST("/shipments/:id/events", adminOps.AddTrackingEvent)
 
 			adminGroup.GET("/customers", adminOps.ListCustomers)

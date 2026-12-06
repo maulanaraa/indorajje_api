@@ -29,8 +29,8 @@ func getRouter() (*gin.Engine, error) {
 			initErr = err
 			return
 		}
-		database.EnsureSuperAdmin(context.Background(), pool, cfg.SeedSuperAdminEmail, cfg.SeedSuperAdminPassword)
-		database.EnsureTariffs(context.Background(), pool)
+		// Skip EnsureSuperAdmin/EnsureTariffs on serverless cold starts to avoid DB connection spikes;
+		// cmd/api/main.go and cmd/migrate handle seeding and schema migrations.
 		router = server.SetupRouter(cfg, pool)
 	})
 	return router, initErr
