@@ -124,7 +124,10 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 			adminGroup.DELETE("/packages/:id", adminOps.DeletePackage)
 
 			adminGroup.GET("/shopping", adminOps.ListShopping)
+			adminGroup.GET("/shopping/:id", adminOps.GetShoppingDetail)
 			adminGroup.POST("/shopping/:id/quote", adminOps.SendQuotation)
+			adminGroup.POST("/shopping/:id/reject", adminOps.RejectShopping)
+			adminGroup.POST("/shopping/:id/complete", adminOps.CompleteShopping)
 			adminGroup.POST("/shopping/:id/map-items", adminOps.MapShoppingItems)
 
 			adminGroup.POST("/invoices/:id/approve", adminOps.ApproveInvoicePayment)
@@ -154,10 +157,15 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 			adminGroup.POST("/vendors", adminWiring.CreateVendor)
 			adminGroup.GET("/exports", adminWiring.ListExports)
 			adminGroup.GET("/exports/manifest", adminWiring.ExportRedboxManifestCSV)
+			adminGroup.GET("/exports/:id", adminWiring.GetExportDetail)
+			adminGroup.PUT("/exports/:id", adminWiring.UpdateExport)
 			adminGroup.POST("/exports", adminWiring.CreateExport)
 			adminGroup.POST("/exports/:id/departed", adminWiring.MarkExportDeparted)
 			adminGroup.GET("/pickups", adminWiring.ListPickups)
+			adminGroup.GET("/pickups/:id", adminWiring.GetPickupDetail)
 			adminGroup.POST("/pickups", adminWiring.CreatePickup)
+			adminGroup.POST("/pickups/:id/quote", adminWiring.QuotePickup)
+			adminGroup.POST("/pickups/:id/reject", adminWiring.RejectPickup)
 			adminGroup.POST("/pickups/:id/complete", adminWiring.CompletePickup)
 			adminGroup.GET("/reports/:type", adminOps.ExportReportCSV)
 

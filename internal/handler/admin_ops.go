@@ -275,8 +275,9 @@ func (h *AdminOpsHandler) ListShopping(c *gin.Context) {
 	defer cancel()
 
 	rows, err := h.db.Query(ctx, `
-		SELECT sr.id::text, sr.order_no, sr.created_at, u.name, u.suite_no, sr.product_name,
-		       sr.product_url, sr.qty, sr.status, sr.item_price_usd, sr.margin_usd, sr.total_quote_usd,
+		SELECT sr.id::text, sr.order_no, sr.created_at, u.name, u.suite_no, u.email, u.phone,
+		       sr.product_name, sr.product_url, sr.qty, sr.notes, sr.status,
+		       sr.item_price_usd, sr.margin_usd, sr.total_quote_usd,
 		       sr.mapped_package_id::text, p.package_no, sr.item_status
 		FROM shopping_requests sr
 		JOIN users u ON u.id = sr.user_id
@@ -297,9 +298,12 @@ func (h *AdminOpsHandler) ListShopping(c *gin.Context) {
 		RequestedAt     time.Time `json:"requestedAt"`
 		CustomerName    string    `json:"customerName"`
 		SuiteNo         string    `json:"suiteNo"`
+		CustomerEmail   string    `json:"customerEmail"`
+		CustomerPhone   string    `json:"customerPhone"`
 		ProductName     string    `json:"productName"`
 		ProductUrl      string    `json:"productUrl"`
 		Qty             int       `json:"qty"`
+		Notes           string    `json:"notes"`
 		Status          string    `json:"status"`
 		ItemPriceUsd    *float64  `json:"itemPriceUsd,omitempty"`
 		MarginUsd       *float64  `json:"marginUsd,omitempty"`
@@ -312,7 +316,8 @@ func (h *AdminOpsHandler) ListShopping(c *gin.Context) {
 	for rows.Next() {
 		var r rowDTO
 		if err := rows.Scan(&r.ID, &r.OrderNo, &r.RequestedAt, &r.CustomerName, &r.SuiteNo,
-			&r.ProductName, &r.ProductUrl, &r.Qty, &r.Status, &r.ItemPriceUsd, &r.MarginUsd, &r.TotalQuoteUsd,
+			&r.CustomerEmail, &r.CustomerPhone, &r.ProductName, &r.ProductUrl, &r.Qty, &r.Notes,
+			&r.Status, &r.ItemPriceUsd, &r.MarginUsd, &r.TotalQuoteUsd,
 			&r.MappedPackageId, &r.MappedPackageNo, &r.ItemStatus); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "scan error"})
 			return
@@ -361,6 +366,108 @@ func (h *AdminOpsHandler) SendQuotation(c *gin.Context) {
 	`, userID, "Quotation Ready — "+orderNo, fmt.Sprintf("Total quote is $%.2f USD. Please review and approve.", total))
 
 	c.JSON(http.StatusOK, gin.H{"orderNo": orderNo, "totalQuoteUsd": total, "status": "QUOTED"})
+}
+
+func (h *AdminOpsHandler) GetShoppingDetail(c *gin.Context) {
+	reqID := c.Param("id")
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	var r struct {
+		ID              string    `json:"id"`
+		OrderNo         string    `json:"orderNo"`
+		RequestedAt     time.Time `json:"requestedAt"`
+		CustomerName    string    `json:"customerName"`
+		SuiteNo         string    `json:"suiteNo"`
+		CustomerEmail   string    `json:"customerEmail"`
+		CustomerPhone   string    `json:"customerPhone"`
+		ProductName     string    `json:"productName"`
+		ProductUrl      string    `json:"productUrl"`
+		Qty             int       `json:"qty"`
+		Notes           string    `json:"notes"`
+		Status          string    `json:"status"`
+		ItemPriceUsd    *float64  `json:"itemPriceUsd,omitempty"`
+		MarginUsd       *float64  `json:"marginUsd,omitempty"`
+		TotalQuoteUsd   *float64  `json:"totalQuoteUsd,omitempty"`
+		MappedPackageId *string   `json:"mappedPackageId,omitempty"`
+		MappedPackageNo *string   `json:"mappedPackageNo,omitempty"`
+		ItemStatus      string    `json:"itemStatus"`
+	}
+
+	err := h.db.QueryRow(ctx, `
+		SELECT sr.id::text, sr.order_no, sr.created_at, u.name, u.suite_no, u.email, u.phone,
+		       sr.product_name, sr.product_url, sr.qty, sr.notes, sr.status,
+		       sr.item_price_usd, sr.margin_usd, sr.total_quote_usd,
+		       sr.mapped_package_id::text, p.package_no, sr.item_status
+		FROM shopping_requests sr
+		JOIN users u ON u.id = sr.user_id
+		LEFT JOIN packages p ON p.id = sr.mapped_package_id
+		WHERE sr.id = $1::uuid AND sr.deleted_at IS NULL
+	`, reqID).Scan(&r.ID, &r.OrderNo, &r.RequestedAt, &r.CustomerName, &r.SuiteNo,
+		&r.CustomerEmail, &r.CustomerPhone, &r.ProductName, &r.ProductUrl, &r.Qty, &r.Notes,
+		&r.Status, &r.ItemPriceUsd, &r.MarginUsd, &r.TotalQuoteUsd,
+		&r.MappedPackageId, &r.MappedPackageNo, &r.ItemStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "shopping request not found"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"request": r})
+}
+
+func (h *AdminOpsHandler) RejectShopping(c *gin.Context) {
+	reqID := c.Param("id")
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	var userID, orderNo string
+	err := h.db.QueryRow(ctx, `
+		UPDATE shopping_requests
+		SET status = 'REJECTED'
+		WHERE id = $1::uuid AND deleted_at IS NULL
+		RETURNING user_id::text, order_no
+	`, reqID).Scan(&userID, &orderNo)
+	if errors.Is(err, pgx.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "shopping request not found"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+
+	_, _ = h.db.Exec(ctx, `
+		INSERT INTO notifications (user_id, title, body, href)
+		VALUES ($1, $2, $3, '/dashboard/assisted-shopping')
+	`, userID, "Request Rejected — "+orderNo, "Your assisted shopping request was rejected by admin.")
+
+	c.JSON(http.StatusOK, gin.H{"orderNo": orderNo, "status": "REJECTED"})
+}
+
+func (h *AdminOpsHandler) CompleteShopping(c *gin.Context) {
+	reqID := c.Param("id")
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	var orderNo string
+	err := h.db.QueryRow(ctx, `
+		UPDATE shopping_requests
+		SET status = 'IN_WAREHOUSE'
+		WHERE id = $1::uuid AND deleted_at IS NULL
+		RETURNING order_no
+	`, reqID).Scan(&orderNo)
+	if errors.Is(err, pgx.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "shopping request not found"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"orderNo": orderNo, "status": "IN_WAREHOUSE"})
 }
 
 // ==================== INVOICES APPROVAL ====================

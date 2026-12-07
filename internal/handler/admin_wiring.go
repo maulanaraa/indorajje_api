@@ -548,6 +548,64 @@ func (h *AdminWiringHandler) MarkExportDeparted(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "SHIPMENTS DEPARTED"})
 }
 
+func (h *AdminWiringHandler) GetExportDetail(c *gin.Context) {
+	id := c.Param("id")
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	var r struct {
+		ID           string          `json:"id"`
+		Serial       string          `json:"serial"`
+		Mawb         string          `json:"mawb"`
+		DispatchDate string          `json:"dispatchDate"`
+		ToCountry    string          `json:"toCountry"`
+		Status       string          `json:"status"`
+		Boxes        json.RawMessage `json:"boxes"`
+	}
+	if err := h.db.QueryRow(ctx, `
+		SELECT id::text, serial, mawb, dispatch_date, to_country, status, boxes
+		FROM shipment_exports
+		WHERE id = $1::uuid
+		LIMIT 1
+	`, id).Scan(&r.ID, &r.Serial, &r.Mawb, &r.DispatchDate, &r.ToCountry, &r.Status, &r.Boxes); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "export not found"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"export": r})
+}
+
+func (h *AdminWiringHandler) UpdateExport(c *gin.Context) {
+	id := c.Param("id")
+	var req struct {
+		Mawb  *string         `json:"mawb"`
+		Boxes json.RawMessage `json:"boxes"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid export update payload"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	var boxesPtr *string
+	if len(req.Boxes) > 0 {
+		s := string(req.Boxes)
+		boxesPtr = &s
+	}
+
+	if _, err := h.db.Exec(ctx, `
+		UPDATE shipment_exports
+		SET mawb = COALESCE($2, mawb),
+		    boxes = COALESCE($3::jsonb, boxes)
+		WHERE id = $1::uuid
+	`, id, req.Mawb, boxesPtr); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed updating export"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "updated"})
+}
+
 // ==================== SHOPPING PICKUPS ====================
 
 func (h *AdminWiringHandler) ListPickups(c *gin.Context) {
@@ -555,9 +613,12 @@ func (h *AdminWiringHandler) ListPickups(c *gin.Context) {
 	defer cancel()
 
 	rows, err := h.db.Query(ctx, `
-		SELECT id::text, order_no, customer_name, vendor, location, status
-		FROM shopping_pickups
-		ORDER BY created_at DESC
+		SELECT sp.id::text, sp.order_no, sp.customer_name, COALESCE(u.suite_no, ''),
+		       COALESCE(u.email, ''), COALESCE(u.phone, ''),
+		       sp.vendor, sp.location, sp.status, sp.created_at
+		FROM shopping_pickups sp
+		LEFT JOIN users u ON LOWER(u.name) = LOWER(sp.customer_name)
+		ORDER BY sp.created_at DESC
 		LIMIT 100
 	`)
 	if err != nil {
@@ -567,17 +628,22 @@ func (h *AdminWiringHandler) ListPickups(c *gin.Context) {
 	defer rows.Close()
 
 	type rowDTO struct {
-		ID           string `json:"id"`
-		OrderNo      string `json:"orderNo"`
-		CustomerName string `json:"customerName"`
-		Vendor       string `json:"vendor"`
-		Location     string `json:"location"`
-		Status       string `json:"status"`
+		ID            string    `json:"id"`
+		OrderNo       string    `json:"orderNo"`
+		CustomerName  string    `json:"customerName"`
+		SuiteNo       string    `json:"suiteNo"`
+		CustomerEmail string    `json:"customerEmail"`
+		CustomerPhone string    `json:"customerPhone"`
+		Vendor        string    `json:"vendor"`
+		Location      string    `json:"location"`
+		Status        string    `json:"status"`
+		CreatedAt     time.Time `json:"createdAt"`
 	}
 	items := []rowDTO{}
 	for rows.Next() {
 		var r rowDTO
-		if rows.Scan(&r.ID, &r.OrderNo, &r.CustomerName, &r.Vendor, &r.Location, &r.Status) == nil {
+		if rows.Scan(&r.ID, &r.OrderNo, &r.CustomerName, &r.SuiteNo, &r.CustomerEmail, &r.CustomerPhone,
+			&r.Vendor, &r.Location, &r.Status, &r.CreatedAt) == nil {
 			items = append(items, r)
 		}
 	}
@@ -624,6 +690,74 @@ func (h *AdminWiringHandler) CompletePickup(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"status": "PICKED UP"})
+}
+
+func (h *AdminWiringHandler) GetPickupDetail(c *gin.Context) {
+	id := c.Param("id")
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	var r struct {
+		ID            string    `json:"id"`
+		OrderNo       string    `json:"orderNo"`
+		CustomerName  string    `json:"customerName"`
+		SuiteNo       string    `json:"suiteNo"`
+		CustomerEmail string    `json:"customerEmail"`
+		CustomerPhone string    `json:"customerPhone"`
+		Vendor        string    `json:"vendor"`
+		Location      string    `json:"location"`
+		Status        string    `json:"status"`
+		CreatedAt     time.Time `json:"createdAt"`
+	}
+	err := h.db.QueryRow(ctx, `
+		SELECT sp.id::text, sp.order_no, sp.customer_name, COALESCE(u.suite_no, ''),
+		       COALESCE(u.email, ''), COALESCE(u.phone, ''),
+		       sp.vendor, sp.location, sp.status, sp.created_at
+		FROM shopping_pickups sp
+		LEFT JOIN users u ON LOWER(u.name) = LOWER(sp.customer_name)
+		WHERE sp.id = $1::uuid
+	`, id).Scan(&r.ID, &r.OrderNo, &r.CustomerName, &r.SuiteNo, &r.CustomerEmail, &r.CustomerPhone,
+		&r.Vendor, &r.Location, &r.Status, &r.CreatedAt)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "pickup request not found"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"pickup": r})
+}
+
+func (h *AdminWiringHandler) QuotePickup(c *gin.Context) {
+	id := c.Param("id")
+	var req struct {
+		EstimatedAmountUsd float64 `json:"estimatedAmountUsd" binding:"required,gt=0"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "estimatedAmountUsd must be > 0"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	if _, err := h.db.Exec(ctx, `
+		UPDATE shopping_pickups SET status = 'CONFIRMED' WHERE id = $1::uuid
+	`, id); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed updating pickup"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "CONFIRMED", "estimatedAmountUsd": req.EstimatedAmountUsd})
+}
+
+func (h *AdminWiringHandler) RejectPickup(c *gin.Context) {
+	id := c.Param("id")
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	if _, err := h.db.Exec(ctx, `
+		UPDATE shopping_pickups SET status = 'CANCELLED' WHERE id = $1::uuid
+	`, id); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed rejecting pickup"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "CANCELLED"})
 }
 
 // ==================== CURRENCY CONVERSION RATES ====================
