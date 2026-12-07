@@ -35,6 +35,7 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 	notifs := handler.NewNotificationHandler(dbPool)
 	customer := handler.NewCustomerHandler(dbPool)
 	storage := handler.NewStorageHandler(r2Svc, supaSvc)
+	storage.SetDB(dbPool)
 	pub := handler.NewPublicHandler(dbPool, trackSvc)
 
 	publicRateLimit := middleware.RateLimitByIP(30, time.Minute)

@@ -560,7 +560,8 @@ func (h *CustomerHandler) CheckoutShipment(c *gin.Context) {
 	trackingCode := fmt.Sprintf("RB-%d", 98000+shpSeq)
 	invoiceNo := fmt.Sprintf("INV-%s-%03d", now.Format("0601"), invSeq)
 	idrRate, mvrRate := loadActiveCurrencyRates(ctx, h.db)
-	amountIdr, amountUsd, amountMvr := lockCurrenciesFromUsdWithRates(req.ShippingFeeUsd, idrRate, mvrRate)
+	verifiedFeeUsd := resolveServerShippingFeeUsd(ctx, tx, toCountry, req.Courier, totalWeight, idrRate, req.ShippingFeeUsd)
+	amountIdr, amountUsd, amountMvr := lockCurrenciesFromUsdWithRates(verifiedFeeUsd, idrRate, mvrRate)
 
 	var idemPtr *string
 	if idemKey != "" {
@@ -624,6 +625,88 @@ func (h *CustomerHandler) CheckoutShipment(c *gin.Context) {
 		"amountUsd":    amountUsd,
 		"amountMvr":    amountMvr,
 	})
+}
+
+func resolveServerShippingFeeUsd(
+	ctx context.Context,
+	tx pgx.Tx,
+	toCountry string,
+	courier string,
+	totalWeight float64,
+	idrRate float64,
+	fallbackUsd float64,
+) float64 {
+	if idrRate <= 0 {
+		idrRate = 15800
+	}
+	w := math.Max(totalWeight, 0.5)
+
+	rows, err := tx.Query(ctx, `
+		SELECT weight_kg::float8, band_start_kg::float8, band_end_kg::float8,
+		       price_idr::float8, is_flat, COALESCE(addon_half_kg_idr::float8, 0)
+		FROM tariffs
+		WHERE active = TRUE
+		  AND UPPER(courier) = UPPER($1)
+		  AND (LOWER(country_name) = LOWER($2) OR LOWER(country_code) = LOWER($2))
+		ORDER BY CASE WHEN package_type = 'PACKAGE' THEN 0 ELSE 1 END,
+		         COALESCE(band_start_kg, weight_kg) ASC,
+		         weight_kg ASC
+	`, courier, strings.TrimSpace(toCountry))
+	if err != nil {
+		return fallbackUsd
+	}
+	defer rows.Close()
+
+	type tRow struct {
+		weightKg   float64
+		startKg    *float64
+		endKg      *float64
+		priceIdr   float64
+		isFlat     bool
+		addonHalf  float64
+	}
+	var list []tRow
+	for rows.Next() {
+		var r tRow
+		if rows.Scan(&r.weightKg, &r.startKg, &r.endKg, &r.priceIdr, &r.isFlat, &r.addonHalf) == nil {
+			list = append(list, r)
+		}
+	}
+	if len(list) == 0 {
+		return fallbackUsd
+	}
+
+	// 1. Prefer explicit band_start_kg / band_end_kg range match
+	for _, r := range list {
+		if r.startKg != nil && w >= *r.startKg && (r.endKg == nil || w <= *r.endKg) {
+			usd := r.priceIdr / idrRate
+			if r.isFlat {
+				return math.Round(usd*100) / 100
+			}
+			return math.Round((usd*math.Max(w, 1))*100) / 100
+		}
+	}
+
+	// 2. Fallback to bracket weight_kg match (smallest weight_kg >= totalWeight)
+	for _, r := range list {
+		if r.weightKg >= w {
+			usd := r.priceIdr / idrRate
+			return math.Round(usd*100) / 100
+		}
+	}
+
+	// 3. Weight exceeds highest bracket: use highest bracket + addon per 0.5kg if configured
+	last := list[len(list)-1]
+	baseIdr := last.priceIdr
+	if !last.isFlat && w > last.weightKg {
+		if last.addonHalf > 0 {
+			extraSteps := math.Ceil((w - last.weightKg) / 0.5)
+			baseIdr += extraSteps * last.addonHalf
+		} else if last.weightKg > 0 {
+			baseIdr = (last.priceIdr / last.weightKg) * w
+		}
+	}
+	return math.Round((baseIdr/idrRate)*100) / 100
 }
 
 func (h *CustomerHandler) ListShipments(c *gin.Context) {

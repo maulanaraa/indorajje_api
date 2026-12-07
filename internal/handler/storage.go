@@ -10,15 +10,21 @@ import (
 	"indoraajje-api/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type StorageHandler struct {
 	r2   *service.R2StorageService
 	supa *service.SupabaseStorageService
+	db   *pgxpool.Pool
 }
 
 func NewStorageHandler(r2 *service.R2StorageService, supa *service.SupabaseStorageService) *StorageHandler {
 	return &StorageHandler{r2: r2, supa: supa}
+}
+
+func (h *StorageHandler) SetDB(db *pgxpool.Pool) {
+	h.db = db
 }
 
 func (h *StorageHandler) PresignUpload(c *gin.Context) {
@@ -105,10 +111,31 @@ func (h *StorageHandler) PresignView(c *gin.Context) {
 		return
 	}
 
-	// Anti-IDOR: customers may only view objects under their own userID prefix
+	// Anti-IDOR: customers may view objects under their own userID prefix,
+	// or package/shipment photos belonging to their own packages/shipments.
 	if role == "CUSTOMER" && !strings.Contains(objectKey, "/"+userID+"/") {
-		c.JSON(http.StatusForbidden, gin.H{"error": "forbidden"})
-		return
+		allowed := false
+		if h.db != nil && strings.HasPrefix(objectKey, "package_photo/") {
+			var exists bool
+			err := h.db.QueryRow(c.Request.Context(), `
+				SELECT EXISTS (
+					SELECT 1 FROM packages p
+					WHERE p.user_id = $1::uuid AND p.deleted_at IS NULL
+					  AND p.photo_keys ? $2
+				) OR EXISTS (
+					SELECT 1 FROM shipments s
+					WHERE s.user_id = $1::uuid AND s.deleted_at IS NULL
+					  AND s.photo_keys ? $2
+				)
+			`, userID, objectKey).Scan(&exists)
+			if err == nil && exists {
+				allowed = true
+			}
+		}
+		if !allowed {
+			c.JSON(http.StatusForbidden, gin.H{"error": "forbidden"})
+			return
+		}
 	}
 
 	if h.supa != nil && h.supa.IsConfigured() {

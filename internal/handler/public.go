@@ -32,13 +32,14 @@ func (h *PublicHandler) ListRates(c *gin.Context) {
 
 	rows, err := h.db.Query(ctx, `
 		SELECT id::text, country_code, country_name, zone, courier, package_type,
-		       weight_kg, price_idr, addon_half_kg_idr, eta_days
+		       weight_kg::float8, band_start_kg::float8, band_end_kg::float8,
+		       price_idr::float8, is_flat, addon_half_kg_idr::float8, eta_days
 		FROM tariffs
 		WHERE active = TRUE
 		  AND ($1 = '' OR country_code = $1)
 		  AND ($2 = '' OR courier = $2)
-		ORDER BY country_name ASC, courier ASC, weight_kg ASC
-		LIMIT 500
+		ORDER BY country_name ASC, courier ASC, COALESCE(band_start_kg, weight_kg) ASC, weight_kg ASC
+		LIMIT 3000
 	`, country, courier)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
@@ -54,7 +55,10 @@ func (h *PublicHandler) ListRates(c *gin.Context) {
 		Courier        string   `json:"courier"`
 		PackageType    string   `json:"packageType"`
 		WeightKg       float64  `json:"weightKg"`
+		BandStartKg    *float64 `json:"bandStartKg,omitempty"`
+		BandEndKg      *float64 `json:"bandEndKg,omitempty"`
 		PriceIdr       float64  `json:"priceIdr"`
+		IsFlat         bool     `json:"isFlat"`
 		AddOnHalfKgIdr *float64 `json:"addOnHalfKgIdr,omitempty"`
 		EtaDays        string   `json:"etaDays"`
 	}
@@ -62,7 +66,7 @@ func (h *PublicHandler) ListRates(c *gin.Context) {
 	for rows.Next() {
 		var r rateDTO
 		if err := rows.Scan(&r.ID, &r.CountryCode, &r.CountryName, &r.Zone, &r.Courier,
-			&r.PackageType, &r.WeightKg, &r.PriceIdr, &r.AddOnHalfKgIdr, &r.EtaDays); err != nil {
+			&r.PackageType, &r.WeightKg, &r.BandStartKg, &r.BandEndKg, &r.PriceIdr, &r.IsFlat, &r.AddOnHalfKgIdr, &r.EtaDays); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "scan error"})
 			return
 		}
