@@ -556,7 +556,11 @@ func (h *CustomerHandler) CheckoutShipment(c *gin.Context) {
 	}
 
 	now := time.Now().UTC()
-	shipmentNo := fmt.Sprintf("SHP-%s-%03d", now.Format("0601"), shpSeq)
+	prefix := "IDRJ"
+	if req.Courier == "REDBOX" {
+		prefix = "RB"
+	}
+	shipmentNo := fmt.Sprintf("%s-%03d-%03d", prefix, 260+(shpSeq/1000), shpSeq%1000)
 	trackingCode := fmt.Sprintf("RB-%d", 98000+shpSeq)
 	invoiceNo := fmt.Sprintf("INV-%s-%03d", now.Format("0601"), invSeq)
 	idrRate, mvrRate := loadActiveCurrencyRates(ctx, h.db)
