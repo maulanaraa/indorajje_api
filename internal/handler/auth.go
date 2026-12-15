@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"math/big"
 	"net/http"
 	"net/url"
 	"strings"
@@ -76,6 +77,21 @@ type authUserDTO struct {
 	Verified bool   `json:"verified"`
 }
 
+// generateSuiteCode produces a 6-character alphanumeric mix formatted as XXX-XXX (e.g. A1B-2C3).
+func generateSuiteCode() string {
+	const charset = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	buf := make([]byte, 6)
+	for i := range buf {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(charset))))
+		if err != nil {
+			buf[i] = charset[i%len(charset)]
+			continue
+		}
+		buf[i] = charset[n.Int64()]
+	}
+	return fmt.Sprintf("%s-%s", string(buf[:3]), string(buf[3:]))
+}
+
 func (h *AuthHandler) Register(c *gin.Context) {
 	var req registerReq
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -100,12 +116,7 @@ func (h *AuthHandler) Register(c *gin.Context) {
 	}
 	defer tx.Rollback(ctx)
 
-	var seqVal int64
-	if err := tx.QueryRow(ctx, `SELECT nextval('suite_no_seq')`).Scan(&seqVal); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to allocate suite id"})
-		return
-	}
-	suiteNo := fmt.Sprintf("RB-%d", seqVal)
+	suiteNo := generateSuiteCode()
 
 	var user authUserDTO
 	err = tx.QueryRow(ctx, `
@@ -600,12 +611,7 @@ func (h *AuthHandler) GoogleAuth(c *gin.Context) {
 	`, gInfo.Sub, email).Scan(&user.ID, &user.SuiteNo, &user.Name, &user.Email, &user.Phone, &user.Role, &user.Verified, &active)
 
 	if errors.Is(err, pgx.ErrNoRows) {
-		var seqVal int64
-		if err := tx.QueryRow(ctx, `SELECT nextval('suite_no_seq')`).Scan(&seqVal); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to allocate suite id"})
-			return
-		}
-		suiteNo := fmt.Sprintf("RB-%d", seqVal)
+		suiteNo := generateSuiteCode()
 		displayName := strings.TrimSpace(gInfo.Name)
 		if displayName == "" {
 			displayName = strings.Split(email, "@")[0]

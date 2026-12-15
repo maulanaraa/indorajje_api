@@ -810,12 +810,7 @@ func (h *AdminOpsHandler) CreateCustomer(c *gin.Context) {
 	}
 	defer tx.Rollback(ctx)
 
-	var seqVal int64
-	if err := tx.QueryRow(ctx, `SELECT nextval('suite_no_seq')`).Scan(&seqVal); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to allocate suite id"})
-		return
-	}
-	suiteNo := fmt.Sprintf("RB-%d", seqVal)
+	suiteNo := generateSuiteCode()
 	email := strings.ToLower(strings.TrimSpace(body.Email))
 
 	var id string
