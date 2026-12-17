@@ -120,6 +120,7 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 			adminGroup.POST("/packages/:id/logs", adminWiring.AddPackageLog)
 			adminGroup.POST("/packages", adminOps.CreatePackage)
 			adminGroup.POST("/packages/:id/update", adminOps.UpdatePackageInfo)
+			adminGroup.POST("/packages/:id/ocr-items", adminOps.GeneratePackageItemsOCR)
 			adminGroup.POST("/packages/:id/missing-docs", adminOps.ToggleMissingDocs)
 			adminGroup.POST("/packages/:id/photos", adminOps.AddPackagePhoto)
 			adminGroup.POST("/packages/:id/verify-invoice", adminOps.VerifyPackageInvoice)
@@ -131,12 +132,15 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 			adminGroup.POST("/shopping/:id/update-item", adminOps.UpdateShoppingItem)
 			adminGroup.POST("/shopping/:id/reject", adminOps.RejectShopping)
 			adminGroup.POST("/shopping/:id/complete", adminOps.CompleteShopping)
+			adminGroup.POST("/shopping/sync-sheet", adminOps.SyncAllShoppingToSheet)
+			adminGroup.POST("/shopping/:id/sync-sheet", adminOps.SyncShoppingToSheet)
 			adminGroup.POST("/shopping/:id/map-items", adminOps.MapShoppingItems)
 
 			adminGroup.POST("/invoices/:id/approve", adminOps.ApproveInvoicePayment)
 
 			adminGroup.GET("/shipments", adminOps.ListShipments)
 			adminGroup.GET("/shipments/:id", adminOps.GetShipmentDetail)
+			adminGroup.POST("/shipments/:id/update", adminOps.UpdateShipmentInfo)
 			adminGroup.POST("/shipments/:id/raise-invoice", adminOps.RaiseShipmentInvoice)
 			adminGroup.GET("/shipments/:id/logs", adminWiring.GetShipmentLogs)
 			adminGroup.POST("/shipments/:id/logs", adminWiring.AddShipmentLog)
@@ -175,6 +179,8 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 
 			adminGroup.GET("/users", adminUsers.ListStaff)
 			adminGroup.POST("/users", middleware.RequireAuth(cfg.JWTAccessSecret, "SUPER_ADMIN"), adminUsers.CreateStaff)
+			adminGroup.GET("/settings", middleware.RequireAuth(cfg.JWTAccessSecret, "SUPER_ADMIN"), adminOps.GetAdminSettings)
+			adminGroup.POST("/settings", middleware.RequireAuth(cfg.JWTAccessSecret, "SUPER_ADMIN"), adminOps.UpdateAdminSettings)
 		}
 	}
 

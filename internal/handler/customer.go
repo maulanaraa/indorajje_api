@@ -556,9 +556,16 @@ func (h *CustomerHandler) CheckoutShipment(c *gin.Context) {
 	}
 
 	now := time.Now().UTC()
-	prefix := "IDRJ"
-	if req.Courier == "REDBOX" {
+	prefix := "IDRJE"
+	switch strings.ToUpper(strings.TrimSpace(req.Courier)) {
+	case "REDBOX":
 		prefix = "RB"
+	case "EMS", "REGULAR", "INDORAAJJE_REGULAR":
+		prefix = "IDRJR"
+	case "GOORITA", "PRIORITY", "INDORAAJJE_PRIORITY":
+		prefix = "IDRJP"
+	case "DHL", "EXPRESS", "INDORAAJJE_EXPRESS":
+		prefix = "IDRJE"
 	}
 	shipmentNo := fmt.Sprintf("%s-%03d-%03d", prefix, 260+(shpSeq/1000), shpSeq%1000)
 	trackingCode := fmt.Sprintf("RB-%d", 98000+shpSeq)

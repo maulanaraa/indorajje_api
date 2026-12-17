@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/csv"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"math"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -1066,9 +1069,16 @@ func (h *AdminOpsHandler) GetPackageDetail(c *gin.Context) {
 		TrackingNo          string    `json:"trackingNo"`
 		CourierLocal        string    `json:"courierLocal"`
 		CustomerName        string    `json:"customerName"`
+		CustomerEmail       string    `json:"customerEmail"`
+		CustomerPhone       string    `json:"customerPhone"`
 		SuiteNo             string    `json:"suiteNo"`
+		Description         string    `json:"description"`
+		CreatedByName       string    `json:"createdByName"`
 		ReceivedAt          time.Time `json:"receivedAt"`
 		WeightKg            float64   `json:"weightKg"`
+		LengthCm            float64   `json:"lengthCm"`
+		WidthCm             float64   `json:"widthCm"`
+		HeightCm            float64   `json:"heightCm"`
 		VolWeightKg         float64   `json:"volWeightKg"`
 		InvoiceVerifyStatus string    `json:"invoiceVerifyStatus"`
 		Status              string    `json:"status"`
@@ -1076,14 +1086,19 @@ func (h *AdminOpsHandler) GetPackageDetail(c *gin.Context) {
 	}
 	err := h.db.QueryRow(ctx, `
 		SELECT p.id::text, p.package_no, COALESCE(r.code, '-'), p.local_tracking_no, p.courier_local,
-		       u.name, u.suite_no, p.received_at, p.actual_weight_kg, p.vol_weight_kg,
+		       u.name, COALESCE(u.email, ''), COALESCE(u.phone, ''), u.suite_no, COALESCE(p.description, ''),
+		       COALESCE(NULLIF(p.created_by_name, ''), 'Admin Indo'),
+		       p.received_at, p.actual_weight_kg, p.length_cm, p.width_cm, p.height_cm, p.vol_weight_kg,
 		       p.invoice_verify_status, p.status, COALESCE(p.photo_keys, '[]'::jsonb)
 		FROM packages p
 		JOIN users u ON u.id = p.user_id
 		LEFT JOIN racks r ON r.id = p.rack_id
 		WHERE p.id = $1::uuid AND p.deleted_at IS NULL
 	`, id).Scan(&pkg.ID, &pkg.PackageNo, &pkg.Rack, &pkg.TrackingNo, &pkg.CourierLocal,
-		&pkg.CustomerName, &pkg.SuiteNo, &pkg.ReceivedAt, &pkg.WeightKg, &pkg.VolWeightKg, &pkg.InvoiceVerifyStatus, &pkg.Status, &pkg.PhotoKeys)
+		&pkg.CustomerName, &pkg.CustomerEmail, &pkg.CustomerPhone, &pkg.SuiteNo, &pkg.Description,
+		&pkg.CreatedByName,
+		&pkg.ReceivedAt, &pkg.WeightKg, &pkg.LengthCm, &pkg.WidthCm, &pkg.HeightCm, &pkg.VolWeightKg,
+		&pkg.InvoiceVerifyStatus, &pkg.Status, &pkg.PhotoKeys)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "package not found"})
 		return
@@ -1195,9 +1210,10 @@ func (h *AdminOpsHandler) GetShipmentDetail(c *gin.Context) {
 		Payment       string    `json:"payment"`
 		Locked        bool      `json:"locked"`
 		CreatedAt     time.Time `json:"createdAt"`
-		InvoiceID     string    `json:"invoiceId"`
-		InvoiceNo     string    `json:"invoiceNo"`
-		PhotoKeys     []string  `json:"photoKeys"`
+		InvoiceID     string          `json:"invoiceId"`
+		InvoiceNo     string          `json:"invoiceNo"`
+		PhotoKeys     []string        `json:"photoKeys"`
+		Pieces        json.RawMessage `json:"pieces"`
 	}
 	var billTo struct {
 		Company     string `json:"company"`
@@ -1212,16 +1228,16 @@ func (h *AdminOpsHandler) GetShipmentDetail(c *gin.Context) {
 	}
 
 	err := h.db.QueryRow(ctx, `
-		SELECT s.id::text, s.shipment_no, s.tracking_code, s.courier, s.courier_awb,
+		SELECT s.id::text, s.shipment_no, s.tracking_code, s.courier, COALESCE(s.courier_awb, ''),
 		       s.to_country, s.total_weight_kg, s.shipping_fee_usd, s.status,
 		       s.payment_status, s.locked, s.created_at,
-		       COALESCE(i.id::text, ''), COALESCE(i.invoice_no, ''), COALESCE(s.photo_keys, '[]'::jsonb),
-		       u.name, u.email, u.phone, u.suite_no,
-		       a.address_line, a.city, a.postal_code, a.country
+		       COALESCE(i.id::text, ''), COALESCE(i.invoice_no, ''), COALESCE(s.photo_keys, '[]'::jsonb), COALESCE(s.pieces, '[]'::jsonb),
+		       u.name, COALESCE(u.email, ''), COALESCE(u.phone, ''), u.suite_no,
+		       COALESCE(a.address_line, ''), COALESCE(a.city, ''), COALESCE(a.postal_code, ''), COALESCE(a.country, '')
 		FROM shipments s
 		JOIN users u ON u.id = s.user_id
 		JOIN customer_addresses a ON a.id = s.address_id
-		LEFT JOIN invoices i ON i.shipment_id = s.id
+		LEFT JOIN invoices i ON i.reference_id = s.id AND i.type = 'SHIPPING_FREIGHT'
 		WHERE (s.id::text = $1 OR LOWER(s.shipment_no) = LOWER($1))
 		  AND s.deleted_at IS NULL
 		LIMIT 1
@@ -1229,7 +1245,7 @@ func (h *AdminOpsHandler) GetShipmentDetail(c *gin.Context) {
 		&sh.ID, &sh.ShipmentNo, &sh.TrackingCode, &sh.Courier, &sh.CourierAwb,
 		&sh.ToCountry, &sh.TotalWeightKg, &sh.ShippingFee, &sh.Status,
 		&sh.Payment, &sh.Locked, &sh.CreatedAt,
-		&sh.InvoiceID, &sh.InvoiceNo, &sh.PhotoKeys,
+		&sh.InvoiceID, &sh.InvoiceNo, &sh.PhotoKeys, &sh.Pieces,
 		&billTo.Name, &billTo.Email, &billTo.Phone, &billTo.SuiteNo,
 		&billTo.AddressLine, &billTo.City, &billTo.PostalCode, &billTo.Country,
 	)
@@ -1238,6 +1254,7 @@ func (h *AdminOpsHandler) GetShipmentDetail(c *gin.Context) {
 		return
 	}
 	if err != nil {
+		fmt.Printf("[GetShipmentDetail] scan error for %s: %v\n", shipmentID, err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
 		return
 	}
@@ -1254,7 +1271,7 @@ func (h *AdminOpsHandler) GetShipmentDetail(c *gin.Context) {
 		RackCode         string  `json:"rackCode"`
 	}
 	pkgRows, err := h.db.Query(ctx, `
-		SELECT p.id::text, p.package_no, p.tracking_no, p.courier,
+		SELECT p.id::text, p.package_no, p.local_tracking_no, p.courier_local,
 		       p.actual_weight_kg, p.vol_weight_kg, p.declared_value_usd,
 		       p.description, COALESCE(r.code, '-')
 		FROM shipment_packages sp
@@ -1492,6 +1509,7 @@ func (h *AdminOpsHandler) UpdatePackageInfo(c *gin.Context) {
 	var req struct {
 		RackCode        string   `json:"rackCode"`
 		LocalTrackingNo string   `json:"localTrackingNo"`
+		CourierLocal    string   `json:"courierLocal"`
 		Description     string   `json:"description"`
 		Categories      string   `json:"categories"`
 		ActualWeightKg  *float64 `json:"actualWeightKg"`
@@ -1541,21 +1559,78 @@ func (h *AdminOpsHandler) UpdatePackageInfo(c *gin.Context) {
 		UPDATE packages
 		SET rack_id = COALESCE($2::uuid, rack_id),
 		    local_tracking_no = COALESCE(NULLIF($3, ''), local_tracking_no),
-		    description = COALESCE(NULLIF($4, ''), description),
-		    categories = COALESCE(NULLIF($5, ''), categories),
-		    actual_weight_kg = $6,
-		    length_cm = $7,
-		    width_cm = $8,
-		    height_cm = $9,
-		    vol_weight_kg = $10
+		    courier_local = COALESCE(NULLIF($4, ''), courier_local),
+		    description = COALESCE(NULLIF($5, ''), description),
+		    categories = COALESCE(NULLIF($6, ''), categories),
+		    actual_weight_kg = $7,
+		    length_cm = $8,
+		    width_cm = $9,
+		    height_cm = $10,
+		    vol_weight_kg = $11
 		WHERE id = $1::uuid AND deleted_at IS NULL
-	`, pkgID, rackID, strings.TrimSpace(req.LocalTrackingNo), strings.TrimSpace(req.Description),
-		strings.TrimSpace(req.Categories), w, l, wd, hg, vol)
+	`, pkgID, rackID, strings.TrimSpace(req.LocalTrackingNo), strings.TrimSpace(req.CourierLocal),
+		strings.TrimSpace(req.Description), strings.TrimSpace(req.Categories), w, l, wd, hg, vol)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed updating package"})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "volWeightKg": vol})
+}
+
+func (h *AdminOpsHandler) UpdateShipmentInfo(c *gin.Context) {
+	shipmentID := c.Param("id")
+	type pieceReq struct {
+		WeightKg float64 `json:"weightKg"`
+		LengthCm float64 `json:"lengthCm"`
+		WidthCm  float64 `json:"widthCm"`
+		HeightCm float64 `json:"heightCm"`
+	}
+	var req struct {
+		Pieces []pieceReq `json:"pieces" binding:"required,min=1"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "pieces are required"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	var currentStatus string
+	if err := h.db.QueryRow(ctx, `
+		SELECT status FROM shipments WHERE id = $1::uuid AND deleted_at IS NULL
+	`, shipmentID).Scan(&currentStatus); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "shipment not found"})
+		return
+	}
+	if currentStatus != "SHIP_REQUEST" && currentStatus != "SHIP_REQUESTED" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "shipment information can only be updated while status is SHIP_REQUEST"})
+		return
+	}
+
+	totalWeight := 0.0
+	for _, p := range req.Pieces {
+		if p.WeightKg > 0 {
+			totalWeight += p.WeightKg
+		}
+	}
+	totalWeight = math.Round(totalWeight*100) / 100
+	piecesJSON, err := json.Marshal(req.Pieces)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid pieces"})
+		return
+	}
+
+	if _, err := h.db.Exec(ctx, `
+		UPDATE shipments
+		SET total_weight_kg = $2,
+		    pieces = $3::jsonb
+		WHERE id = $1::uuid AND deleted_at IS NULL
+	`, shipmentID, totalWeight, string(piecesJSON)); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed updating shipment"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "totalWeightKg": totalWeight})
 }
 
 func (h *AdminOpsHandler) ToggleMissingDocs(c *gin.Context) {
@@ -1654,4 +1729,246 @@ func (h *AdminOpsHandler) RaiseShipmentInvoice(c *gin.Context) {
 		"amountMvr": amountMvr,
 		"status":    "UNPAID",
 	})
+}
+
+func (h *AdminOpsHandler) SyncShoppingToSheet(c *gin.Context) {
+	srID := c.Param("id")
+	actorID := c.GetString("userID")
+	webhookURL := h.getAppSetting(c.Request.Context(), "google_sheet_webhook_url", "GOOGLE_SHEET_WEBHOOK_URL")
+	if webhookURL == "" {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "GOOGLE_SHEET_WEBHOOK_URL is not configured"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)
+	defer cancel()
+
+	processedBy := "Admin Indo"
+	if actorID != "" {
+		_ = h.db.QueryRow(ctx, `SELECT name FROM users WHERE id = $1::uuid`, actorID).Scan(&processedBy)
+	}
+
+	var orderNo, productName, productUrl, status, customerName, suiteNo string
+	var qty int
+	var totalQuoteUsd float64
+	var createdAt time.Time
+	err := h.db.QueryRow(ctx, `
+		SELECT sr.order_no, sr.product_name, sr.product_url, sr.qty, COALESCE(sr.total_quote_usd, 0), sr.status, sr.created_at,
+		       u.name, u.suite_no
+		FROM shopping_requests sr
+		JOIN users u ON u.id = sr.user_id
+		WHERE sr.id = $1::uuid
+	`, srID).Scan(&orderNo, &productName, &productUrl, &qty, &totalQuoteUsd, &status, &createdAt, &customerName, &suiteNo)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "shopping request not found"})
+		return
+	}
+
+	payload, _ := json.Marshal(map[string]any{
+		"orderNo":       orderNo,
+		"date":          createdAt.Format("2006-01-02 15:04"),
+		"customerName":  customerName,
+		"suiteNo":       suiteNo,
+		"productName":   productName,
+		"productUrl":    productUrl,
+		"qty":           qty,
+		"totalQuoteUsd": totalQuoteUsd,
+		"status":        status,
+		"processedBy":   processedBy,
+	})
+	resp, err := http.Post(webhookURL, "application/json", bytes.NewReader(payload))
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "failed calling Google Sheet webhook"})
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("Google Sheet webhook returned %d", resp.StatusCode)})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "orderNo": orderNo, "processedBy": processedBy})
+}
+
+func (h *AdminOpsHandler) SyncAllShoppingToSheet(c *gin.Context) {
+	actorID := c.GetString("userID")
+	webhookURL := h.getAppSetting(c.Request.Context(), "google_sheet_webhook_url", "GOOGLE_SHEET_WEBHOOK_URL")
+	if webhookURL == "" {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "GOOGLE_SHEET_WEBHOOK_URL is not configured"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
+	defer cancel()
+
+	processedBy := "Admin Indo"
+	if actorID != "" {
+		_ = h.db.QueryRow(ctx, `SELECT name FROM users WHERE id = $1::uuid`, actorID).Scan(&processedBy)
+	}
+
+	rows, err := h.db.Query(ctx, `
+		SELECT sr.id::text, sr.order_no, sr.product_name, sr.product_url, sr.qty, COALESCE(sr.total_quote_usd, 0), sr.status, sr.created_at,
+		       u.name, u.suite_no
+		FROM shopping_requests sr
+		JOIN users u ON u.id = sr.user_id
+		WHERE sr.status IN ('PAID', 'PURCHASED', 'IN_WAREHOUSE', 'INVOICED')
+		  AND sr.synced_to_sheet_at IS NULL
+		ORDER BY sr.created_at ASC
+		LIMIT 100
+	`)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	defer rows.Close()
+
+	synced := 0
+	var syncedIDs []string
+	for rows.Next() {
+		var srID, orderNo, productName, productUrl, status, customerName, suiteNo string
+		var qty int
+		var totalQuoteUsd float64
+		var createdAt time.Time
+		if rows.Scan(&srID, &orderNo, &productName, &productUrl, &qty, &totalQuoteUsd, &status, &createdAt, &customerName, &suiteNo) != nil {
+			continue
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"orderNo":       orderNo,
+			"date":          createdAt.Format("2006-01-02 15:04"),
+			"customerName":  customerName,
+			"suiteNo":       suiteNo,
+			"productName":   productName,
+			"productUrl":    productUrl,
+			"qty":           qty,
+			"totalQuoteUsd": totalQuoteUsd,
+			"status":        status,
+			"processedBy":   processedBy,
+		})
+		resp, postErr := http.Post(webhookURL, "application/json", bytes.NewReader(payload))
+		if postErr == nil {
+			resp.Body.Close()
+			if resp.StatusCode < 400 {
+				synced++
+				syncedIDs = append(syncedIDs, srID)
+			}
+		}
+	}
+	for _, id := range syncedIDs {
+		_, _ = h.db.Exec(ctx, `UPDATE shopping_requests SET synced_to_sheet_at = NOW() WHERE id = $1::uuid`, id)
+	}
+
+	c.JSON(http.StatusOK, gin.H{"ok": true, "syncedCount": synced})
+}
+
+func (h *AdminOpsHandler) GeneratePackageItemsOCR(c *gin.Context) {
+	pkgID := c.Param("id")
+	apiKey := h.getAppSetting(c.Request.Context(), "gemini_api_key", "GEMINI_API_KEY")
+	if apiKey == "" {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "GEMINI_API_KEY is not configured"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
+	defer cancel()
+
+	var description string
+	var photoKeys []string
+	if err := h.db.QueryRow(ctx, `
+		SELECT COALESCE(description, ''), COALESCE(photo_keys, '[]'::jsonb)
+		FROM packages WHERE id = $1::uuid AND deleted_at IS NULL
+	`, pkgID).Scan(&description, &photoKeys); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "package not found"})
+		return
+	}
+
+	prompt := fmt.Sprintf(`Extract package items from this invoice/package context into a JSON array of objects with fields: name (string), qty (integer), amountUsd (number). Convert IDR prices to USD using 1 USD = 15800 IDR. Context: description="%s", files=%v. Return ONLY valid JSON array.`, description, photoKeys)
+	reqBody, _ := json.Marshal(map[string]any{
+		"contents": []map[string]any{
+			{"parts": []map[string]any{{"text": prompt}}},
+		},
+	})
+	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=%s", apiKey)
+	resp, err := http.Post(url, "application/json", bytes.NewReader(reqBody))
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "failed calling Gemini OCR"})
+		return
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 400 {
+		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("Gemini OCR returned %d", resp.StatusCode)})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "raw": string(raw)})
+}
+
+func (h *AdminOpsHandler) getAppSetting(ctx context.Context, key, envFallback string) string {
+	var val string
+	if err := h.db.QueryRow(ctx, `SELECT value FROM app_settings WHERE key = $1`, key).Scan(&val); err == nil {
+		if trimmed := strings.TrimSpace(val); trimmed != "" {
+			return trimmed
+		}
+	}
+	return strings.TrimSpace(os.Getenv(envFallback))
+}
+
+func maskSecret(s string) string {
+	if len(s) <= 8 {
+		if s == "" {
+			return ""
+		}
+		return "****"
+	}
+	return s[:6] + "..." + s[len(s)-4:]
+}
+
+func (h *AdminOpsHandler) GetAdminSettings(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	geminiKey := h.getAppSetting(ctx, "gemini_api_key", "GEMINI_API_KEY")
+	sheetURL := h.getAppSetting(ctx, "google_sheet_webhook_url", "GOOGLE_SHEET_WEBHOOK_URL")
+
+	c.JSON(http.StatusOK, gin.H{
+		"geminiApiKeySet":       geminiKey != "",
+		"geminiApiKeyMasked":    maskSecret(geminiKey),
+		"googleSheetWebhookSet": sheetURL != "",
+		"googleSheetWebhookUrl": sheetURL,
+	})
+}
+
+func (h *AdminOpsHandler) UpdateAdminSettings(c *gin.Context) {
+	var req struct {
+		GeminiApiKey          string `json:"geminiApiKey"`
+		GoogleSheetWebhookUrl string `json:"googleSheetWebhookUrl"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid settings payload"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	if k := strings.TrimSpace(req.GeminiApiKey); k != "" {
+		if _, err := h.db.Exec(ctx, `
+			INSERT INTO app_settings (key, value, updated_at)
+			VALUES ('gemini_api_key', $1, NOW())
+			ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+		`, k); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed saving geminiApiKey"})
+			return
+		}
+	}
+	if u := strings.TrimSpace(req.GoogleSheetWebhookUrl); u != "" {
+		if _, err := h.db.Exec(ctx, `
+			INSERT INTO app_settings (key, value, updated_at)
+			VALUES ('google_sheet_webhook_url', $1, NOW())
+			ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+		`, u); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed saving googleSheetWebhookUrl"})
+			return
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
