@@ -4,3 +4,6 @@
 *.exe
 tmp/
 .DS_Store
+
+.vercel
+.env*

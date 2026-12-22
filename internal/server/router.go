@@ -90,6 +90,7 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 			customerGroup.POST("/self-shopping", customer.CreateSelfShopping)
 
 			customerGroup.GET("/packages", customer.ListPackages)
+			customerGroup.POST("/packages/:id/invoice", customer.UploadPackageInvoice)
 			customerGroup.POST("/shipments/checkout", customer.CheckoutShipment)
 			customerGroup.GET("/shipments", customer.ListShipments)
 
@@ -121,8 +122,12 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 			adminGroup.POST("/packages", adminOps.CreatePackage)
 			adminGroup.POST("/packages/:id/update", adminOps.UpdatePackageInfo)
 			adminGroup.POST("/packages/:id/ocr-items", adminOps.GeneratePackageItemsOCR)
+			adminGroup.POST("/packages/:id/items", adminOps.AddPackageItem)
+			adminGroup.PATCH("/packages/:id/items/:itemId", adminOps.UpdatePackageItem)
+			adminGroup.DELETE("/packages/:id/items/:itemId", adminOps.DeletePackageItem)
 			adminGroup.POST("/packages/:id/missing-docs", adminOps.ToggleMissingDocs)
 			adminGroup.POST("/packages/:id/photos", adminOps.AddPackagePhoto)
+			adminGroup.DELETE("/packages/:id/photos", adminOps.DeletePackagePhoto)
 			adminGroup.POST("/packages/:id/verify-invoice", adminOps.VerifyPackageInvoice)
 			adminGroup.DELETE("/packages/:id", adminOps.DeletePackage)
 
@@ -130,6 +135,7 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 			adminGroup.GET("/shopping/:id", adminOps.GetShoppingDetail)
 			adminGroup.POST("/shopping/:id/quote", adminOps.SendQuotation)
 			adminGroup.POST("/shopping/:id/update-item", adminOps.UpdateShoppingItem)
+			adminGroup.PATCH("/shopping/:id/order-status", adminOps.UpdateShoppingOrderStatus)
 			adminGroup.POST("/shopping/:id/reject", adminOps.RejectShopping)
 			adminGroup.POST("/shopping/:id/complete", adminOps.CompleteShopping)
 			adminGroup.POST("/shopping/sync-sheet", adminOps.SyncAllShoppingToSheet)

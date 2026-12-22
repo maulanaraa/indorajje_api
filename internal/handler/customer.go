@@ -428,7 +428,8 @@ func (h *CustomerHandler) ListPackages(c *gin.Context) {
 
 	rows, err := h.db.Query(ctx, `
 		SELECT id::text, package_no, source, description, actual_weight_kg, length_cm, width_cm, height_cm,
-		       vol_weight_kg, received_at, (invoice_verify_status = 'APPROVED') AS invoice_verified, status
+		       vol_weight_kg, received_at, (invoice_verify_status = 'APPROVED') AS invoice_verified, status,
+		       COALESCE(photo_keys, '[]'::jsonb), COALESCE(invoice_file_key, ''), COALESCE(missing_docs_remarks, '')
 		FROM packages
 		WHERE user_id = $1 AND deleted_at IS NULL
 		ORDER BY received_at DESC
@@ -440,32 +441,106 @@ func (h *CustomerHandler) ListPackages(c *gin.Context) {
 	}
 	defer rows.Close()
 
+	type pkgItemDTO struct {
+		ID     string  `json:"id"`
+		Name   string  `json:"name"`
+		Qty    int     `json:"qty"`
+		Amount float64 `json:"amount"`
+	}
 	type pkgDTO struct {
-		ID                 string    `json:"id"`
-		PackageNo          string    `json:"packageNo"`
-		Source             string    `json:"source"`
-		Description        string    `json:"description"`
-		ActualWeightKg     float64   `json:"actualWeightKg"`
-		LengthCm           float64   `json:"lengthCm"`
-		WidthCm            float64   `json:"widthCm"`
-		HeightCm           float64   `json:"heightCm"`
-		VolumetricWeightKg float64   `json:"volumetricWeightKg"`
-		ReceivedAt         time.Time `json:"receivedAt"`
-		InvoiceVerified    bool      `json:"invoiceVerified"`
-		Status             string    `json:"status"`
+		ID                 string       `json:"id"`
+		PackageNo          string       `json:"packageNo"`
+		Source             string       `json:"source"`
+		Description        string       `json:"description"`
+		ActualWeightKg     float64      `json:"actualWeightKg"`
+		LengthCm           float64      `json:"lengthCm"`
+		WidthCm            float64      `json:"widthCm"`
+		HeightCm           float64      `json:"heightCm"`
+		VolumetricWeightKg float64      `json:"volumetricWeightKg"`
+		ReceivedAt         time.Time    `json:"receivedAt"`
+		InvoiceVerified    bool         `json:"invoiceVerified"`
+		Status             string       `json:"status"`
+		PhotoKeys          []string     `json:"photoKeys"`
+		InvoiceFileKey     string       `json:"invoiceFileKey"`
+		MissingDocsRemarks string       `json:"missingDocsRemarks"`
+		Items              []pkgItemDTO `json:"items"`
 	}
 	items := []pkgDTO{}
+	pkgIDs := []string{}
 	for rows.Next() {
 		var p pkgDTO
 		if err := rows.Scan(&p.ID, &p.PackageNo, &p.Source, &p.Description, &p.ActualWeightKg, &p.LengthCm,
-			&p.WidthCm, &p.HeightCm, &p.VolumetricWeightKg, &p.ReceivedAt, &p.InvoiceVerified, &p.Status); err != nil {
+			&p.WidthCm, &p.HeightCm, &p.VolumetricWeightKg, &p.ReceivedAt, &p.InvoiceVerified, &p.Status, &p.PhotoKeys, &p.InvoiceFileKey, &p.MissingDocsRemarks); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "scan error"})
 			return
 		}
+		p.Items = []pkgItemDTO{}
 		items = append(items, p)
+		pkgIDs = append(pkgIDs, p.ID)
+	}
+	if len(pkgIDs) > 0 {
+		itemRows, err := h.db.Query(ctx, `
+			SELECT id::text, package_id::text, name, qty, unit_price_usd
+			FROM package_items
+			WHERE package_id = ANY($1::uuid[])
+			ORDER BY created_at ASC
+		`, pkgIDs)
+		if err == nil {
+			defer itemRows.Close()
+			byPkg := map[string][]pkgItemDTO{}
+			for itemRows.Next() {
+				var it pkgItemDTO
+				var pid string
+				if err := itemRows.Scan(&it.ID, &pid, &it.Name, &it.Qty, &it.Amount); err == nil {
+					byPkg[pid] = append(byPkg[pid], it)
+				}
+			}
+			for i := range items {
+				if list, ok := byPkg[items[i].ID]; ok {
+					items[i].Items = list
+				}
+			}
+		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{"packages": items})
+}
+
+func (h *CustomerHandler) UploadPackageInvoice(c *gin.Context) {
+	userID := c.GetString("userID")
+	pkgID := c.Param("id")
+	var req struct {
+		FileKey string `json:"fileKey" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "fileKey is required"})
+		return
+	}
+	key := strings.TrimSpace(req.FileKey)
+	if key == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "fileKey is required"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	tag, err := h.db.Exec(ctx, `
+		UPDATE packages
+		SET invoice_file_key = $3,
+		    invoice_verify_status = 'PENDING_REVIEW',
+		    status = 'IN_REVIEW'
+		WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL
+	`, pkgID, userID, key)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save invoice"})
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "package not found"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "status": "IN_REVIEW", "fileKey": key})
 }
 
 // ==================== SHIPMENTS CHECKOUT & INVOICES ====================
@@ -568,7 +643,16 @@ func (h *CustomerHandler) CheckoutShipment(c *gin.Context) {
 		prefix = "IDRJE"
 	}
 	shipmentNo := fmt.Sprintf("%s-%03d-%03d", prefix, 260+(shpSeq/1000), shpSeq%1000)
-	trackingCode := fmt.Sprintf("RB-%d", 98000+shpSeq)
+	courierPrefix := "RB"
+	switch req.Courier {
+	case "DHL":
+		courierPrefix = "IDRJE"
+	case "EMS":
+		courierPrefix = "IDRJR"
+	case "GOORITA":
+		courierPrefix = "IDRJP"
+	}
+	trackingCode := fmt.Sprintf("%s-%03d-%03d", courierPrefix, (shpSeq/1000)%1000+100, shpSeq%1000)
 	invoiceNo := fmt.Sprintf("INV-%s-%03d", now.Format("0601"), invSeq)
 	idrRate, mvrRate := loadActiveCurrencyRates(ctx, h.db)
 	verifiedFeeUsd := resolveServerShippingFeeUsd(ctx, tx, toCountry, req.Courier, totalWeight, idrRate, req.ShippingFeeUsd)
@@ -824,7 +908,7 @@ func (h *CustomerHandler) SubmitPaymentProof(c *gin.Context) {
 	userID := c.GetString("userID")
 	invID := c.Param("id")
 	var req struct {
-		ProofFileKey string `json:"proofFileKey" binding:"required,min=3,max=300"`
+		ProofFileKey string `json:"proofFileKey" binding:"required,min=3"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "proofFileKey is required"})
@@ -832,8 +916,14 @@ func (h *CustomerHandler) SubmitPaymentProof(c *gin.Context) {
 	}
 
 	lowerKey := strings.ToLower(req.ProofFileKey)
-	if !strings.HasSuffix(lowerKey, ".pdf") {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "payment proof must be PDF (.pdf) only"})
+	if !strings.HasSuffix(lowerKey, ".pdf") &&
+		!strings.HasSuffix(lowerKey, ".jpg") &&
+		!strings.HasSuffix(lowerKey, ".jpeg") &&
+		!strings.HasSuffix(lowerKey, ".png") &&
+		!strings.HasPrefix(lowerKey, "data:image/jpeg") &&
+		!strings.HasPrefix(lowerKey, "data:image/png") &&
+		!strings.HasPrefix(lowerKey, "data:application/pdf") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "payment proof must be JPG, PNG, or PDF"})
 		return
 	}
 

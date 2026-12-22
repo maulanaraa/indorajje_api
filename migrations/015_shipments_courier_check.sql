@@ -1,0 +1,3 @@
+ALTER TABLE shipments DROP CONSTRAINT IF EXISTS shipments_courier_check;
+ALTER TABLE shipments ADD CONSTRAINT shipments_courier_check
+  CHECK (courier IN ('DHL', 'EMS', 'GOORITA', 'REDBOX', 'INDORAAJJE_EXPRESS', 'INDORAAJJE_REGULAR', 'INDORAAJJE_PRIORITY'));

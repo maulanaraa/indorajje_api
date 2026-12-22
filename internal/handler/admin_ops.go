@@ -113,6 +113,7 @@ func (h *AdminOpsHandler) ListPackages(c *gin.Context) {
 		WeightKg            float64   `json:"weightKg"`
 		VolWeightKg         float64   `json:"volWeightKg"`
 		InvoiceVerifyStatus string    `json:"invoiceVerifyStatus"`
+		InvoiceFileKey      string    `json:"invoiceFileKey"`
 		Status              string    `json:"status"`
 		Categories          string    `json:"categories"`
 		CreatedByName       string    `json:"createdByName"`
@@ -347,6 +348,7 @@ func (h *AdminOpsHandler) ListShopping(c *gin.Context) {
 		MappedPackageId *string    `json:"mappedPackageId,omitempty"`
 		MappedPackageNo *string    `json:"mappedPackageNo,omitempty"`
 		ItemStatus      string     `json:"itemStatus"`
+		OrderStatus     string     `json:"orderStatus"`
 	}
 	items := []rowDTO{}
 	for rows.Next() {
@@ -448,6 +450,7 @@ func (h *AdminOpsHandler) GetShoppingDetail(c *gin.Context) {
 		MappedPackageId *string    `json:"mappedPackageId,omitempty"`
 		MappedPackageNo *string    `json:"mappedPackageNo,omitempty"`
 		ItemStatus      string     `json:"itemStatus"`
+		OrderStatus     string     `json:"orderStatus"`
 	}
 
 	_, _ = h.db.Exec(ctx, `
@@ -466,7 +469,7 @@ func (h *AdminOpsHandler) GetShoppingDetail(c *gin.Context) {
 		       sr.product_name, sr.product_url, sr.qty, sr.notes, sr.brand, sr.color, sr.size,
 		       sr.reject_reason, sr.quoted_at, sr.status,
 		       sr.item_price_usd, sr.margin_usd, sr.total_quote_usd,
-		       sr.mapped_package_id::text, p.package_no, sr.item_status
+		       sr.mapped_package_id::text, p.package_no, sr.item_status, COALESCE(sr.order_status, '')
 		FROM shopping_requests sr
 		JOIN users u ON u.id = sr.user_id
 		LEFT JOIN packages p ON p.id = sr.mapped_package_id
@@ -475,7 +478,7 @@ func (h *AdminOpsHandler) GetShoppingDetail(c *gin.Context) {
 		&r.CustomerEmail, &r.CustomerPhone, &r.ProductName, &r.ProductUrl, &r.Qty, &r.Notes,
 		&r.Brand, &r.Color, &r.Size, &r.RejectReason, &r.QuotedAt,
 		&r.Status, &r.ItemPriceUsd, &r.MarginUsd, &r.TotalQuoteUsd,
-		&r.MappedPackageId, &r.MappedPackageNo, &r.ItemStatus)
+		&r.MappedPackageId, &r.MappedPackageNo, &r.ItemStatus, &r.OrderStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "shopping request not found"})
 		return
@@ -484,7 +487,63 @@ func (h *AdminOpsHandler) GetShoppingDetail(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
 		return
 	}
+
+	type invDTO struct {
+		ID           string  `json:"id"`
+		InvoiceNo    string  `json:"invoiceNo"`
+		AmountUsd    float64 `json:"amountUsd"`
+		Status       string  `json:"status"`
+		ProofFileKey string  `json:"proofFileKey"`
+	}
+	var inv invDTO
+	var hasInv bool
+	if err := h.db.QueryRow(ctx, `
+		SELECT id::text, invoice_no, amount_usd, status, COALESCE(proof_file_key, '')
+		FROM invoices
+		WHERE reference_id = $1::uuid AND type IN ('ASSISTED_PURCHASE', 'ASSISTED_SHOPPING')
+		ORDER BY created_at DESC
+		LIMIT 1
+	`, reqID).Scan(&inv.ID, &inv.InvoiceNo, &inv.AmountUsd, &inv.Status, &inv.ProofFileKey); err == nil {
+		hasInv = true
+	}
+
+	if hasInv {
+		c.JSON(http.StatusOK, gin.H{"request": r, "invoice": inv})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"request": r})
+}
+
+func (h *AdminOpsHandler) UpdateShoppingOrderStatus(c *gin.Context) {
+	reqID := c.Param("id")
+	var req struct {
+		OrderStatus string `json:"orderStatus"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid payload"})
+		return
+	}
+	osVal := strings.ToUpper(strings.TrimSpace(req.OrderStatus))
+	if osVal != "" && osVal != "ORDERED" && osVal != "RECEIVED" && osVal != "REFUNDED" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "orderStatus must be empty, ORDERED, RECEIVED, or REFUNDED"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	ct, err := h.db.Exec(ctx, `
+		UPDATE shopping_requests SET order_status = $2 WHERE id = $1::uuid AND deleted_at IS NULL
+	`, reqID, osVal)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed updating order status"})
+		return
+	}
+	if ct.RowsAffected() == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "shopping request not found"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "orderStatus": osVal})
 }
 
 func (h *AdminOpsHandler) RejectShopping(c *gin.Context) {
@@ -1081,6 +1140,7 @@ func (h *AdminOpsHandler) GetPackageDetail(c *gin.Context) {
 		HeightCm            float64   `json:"heightCm"`
 		VolWeightKg         float64   `json:"volWeightKg"`
 		InvoiceVerifyStatus string    `json:"invoiceVerifyStatus"`
+		InvoiceFileKey      string    `json:"invoiceFileKey"`
 		Status              string    `json:"status"`
 		PhotoKeys           []string  `json:"photoKeys"`
 	}
@@ -1089,7 +1149,7 @@ func (h *AdminOpsHandler) GetPackageDetail(c *gin.Context) {
 		       u.name, COALESCE(u.email, ''), COALESCE(u.phone, ''), u.suite_no, COALESCE(p.description, ''),
 		       COALESCE(NULLIF(p.created_by_name, ''), 'Admin Indo'),
 		       p.received_at, p.actual_weight_kg, p.length_cm, p.width_cm, p.height_cm, p.vol_weight_kg,
-		       p.invoice_verify_status, p.status, COALESCE(p.photo_keys, '[]'::jsonb)
+		       p.invoice_verify_status, COALESCE(p.invoice_file_key, ''), p.status, COALESCE(p.photo_keys, '[]'::jsonb)
 		FROM packages p
 		JOIN users u ON u.id = p.user_id
 		LEFT JOIN racks r ON r.id = p.rack_id
@@ -1098,7 +1158,7 @@ func (h *AdminOpsHandler) GetPackageDetail(c *gin.Context) {
 		&pkg.CustomerName, &pkg.CustomerEmail, &pkg.CustomerPhone, &pkg.SuiteNo, &pkg.Description,
 		&pkg.CreatedByName,
 		&pkg.ReceivedAt, &pkg.WeightKg, &pkg.LengthCm, &pkg.WidthCm, &pkg.HeightCm, &pkg.VolWeightKg,
-		&pkg.InvoiceVerifyStatus, &pkg.Status, &pkg.PhotoKeys)
+		&pkg.InvoiceVerifyStatus, &pkg.InvoiceFileKey, &pkg.Status, &pkg.PhotoKeys)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "package not found"})
 		return
@@ -1161,7 +1221,7 @@ func (h *AdminOpsHandler) MapShoppingItems(c *gin.Context) {
 	var itemPrice *float64
 	if err := h.db.QueryRow(ctx, `
 		UPDATE shopping_requests
-		SET mapped_package_id = $2::uuid, item_status = 'RECEIVED', status = 'IN_WAREHOUSE', updated_at = NOW()
+		SET mapped_package_id = $2::uuid, item_status = 'RECEIVED', status = 'IN_WAREHOUSE'
 		WHERE id = $1::uuid AND deleted_at IS NULL
 		RETURNING product_name, qty, item_price_usd
 	`, srID, req.PackageID).Scan(&productName, &qty, &itemPrice); err != nil {
@@ -1400,6 +1460,44 @@ func (h *AdminOpsHandler) AddPackagePhoto(c *gin.Context) {
 	h.appendPhotoKey(c, "packages")
 }
 
+func (h *AdminOpsHandler) DeletePackagePhoto(c *gin.Context) {
+	id := c.Param("id")
+	var req struct {
+		Index int `json:"index"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.Index < 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid index"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	var photoKeys []string
+	if err := h.db.QueryRow(ctx, `
+		SELECT COALESCE(photo_keys, '[]'::jsonb) FROM packages WHERE id = $1::uuid AND deleted_at IS NULL
+	`, id).Scan(&photoKeys); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "package not found"})
+		return
+	}
+	if req.Index >= len(photoKeys) {
+		c.JSON(http.StatusOK, gin.H{"photoKeys": photoKeys})
+		return
+	}
+	updated := append(photoKeys[:req.Index], photoKeys[req.Index+1:]...)
+	if updated == nil {
+		updated = []string{}
+	}
+	updatedJSON, _ := json.Marshal(updated)
+	if _, err := h.db.Exec(ctx, `
+		UPDATE packages SET photo_keys = $2::jsonb WHERE id = $1::uuid AND deleted_at IS NULL
+	`, id, string(updatedJSON)); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed deleting photo"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"photoKeys": updated})
+}
+
 func (h *AdminOpsHandler) AddShipmentPhoto(c *gin.Context) {
 	h.appendPhotoKey(c, "shipments")
 }
@@ -1411,14 +1509,14 @@ func (h *AdminOpsHandler) appendPhotoKey(c *gin.Context, table string) {
 	}
 	id := c.Param("id")
 	var req struct {
-		ObjectKey string `json:"objectKey" binding:"required,min=5,max=300"`
+		ObjectKey string `json:"objectKey" binding:"required,min=5"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "objectKey is required"})
 		return
 	}
 	objectKey := strings.TrimSpace(req.ObjectKey)
-	if !strings.HasPrefix(objectKey, "package_photo/") {
+	if !strings.HasPrefix(objectKey, "package_photo/") && !strings.HasPrefix(objectKey, "data:image/") {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid photo objectKey"})
 		return
 	}
@@ -1636,7 +1734,8 @@ func (h *AdminOpsHandler) UpdateShipmentInfo(c *gin.Context) {
 func (h *AdminOpsHandler) ToggleMissingDocs(c *gin.Context) {
 	pkgID := c.Param("id")
 	var req struct {
-		Resolved bool `json:"resolved"`
+		Resolved bool   `json:"resolved"`
+		Remarks  string `json:"remarks"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "resolved boolean is required"})
@@ -1654,7 +1753,7 @@ func (h *AdminOpsHandler) ToggleMissingDocs(c *gin.Context) {
 			return
 		}
 		_, err := h.db.Exec(ctx, `
-			UPDATE packages SET missing_docs_resolved = TRUE, status = 'READY_TO_SEND' WHERE id = $1::uuid AND deleted_at IS NULL
+			UPDATE packages SET missing_docs_resolved = TRUE, status = 'READY_TO_SEND', invoice_verify_status = 'APPROVED' WHERE id = $1::uuid AND deleted_at IS NULL
 		`, pkgID)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed updating missing documents"})
@@ -1665,8 +1764,12 @@ func (h *AdminOpsHandler) ToggleMissingDocs(c *gin.Context) {
 	}
 
 	_, err := h.db.Exec(ctx, `
-		UPDATE packages SET missing_docs_resolved = FALSE, status = 'ACTION_REQUIRED' WHERE id = $1::uuid AND deleted_at IS NULL
-	`, pkgID)
+		UPDATE packages
+		SET missing_docs_resolved = FALSE,
+		    status = 'ACTION_REQUIRED',
+		    missing_docs_remarks = CASE WHEN $2 <> '' THEN $2 ELSE missing_docs_remarks END
+		WHERE id = $1::uuid AND deleted_at IS NULL
+	`, pkgID, strings.TrimSpace(req.Remarks))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed reverting missing documents"})
 		return
@@ -1870,35 +1973,62 @@ func (h *AdminOpsHandler) GeneratePackageItemsOCR(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
 	defer cancel()
 
-	var description string
+	var description, invoiceFileKey string
 	var photoKeys []string
 	if err := h.db.QueryRow(ctx, `
-		SELECT COALESCE(description, ''), COALESCE(photo_keys, '[]'::jsonb)
+		SELECT COALESCE(description, ''), COALESCE(invoice_file_key, ''), COALESCE(photo_keys, '[]'::jsonb)
 		FROM packages WHERE id = $1::uuid AND deleted_at IS NULL
-	`, pkgID).Scan(&description, &photoKeys); err != nil {
+	`, pkgID).Scan(&description, &invoiceFileKey, &photoKeys); err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "package not found"})
 		return
 	}
 
-	prompt := fmt.Sprintf(`Extract package items from this invoice/package context into a JSON array of objects with fields: name (string), qty (integer), amountUsd (number). Convert IDR prices to USD using 1 USD = 15800 IDR. Context: description="%s", files=%v. Return ONLY valid JSON array.`, description, photoKeys)
+	prompt := fmt.Sprintf(`Extract package items from this invoice into a JSON array of objects with fields: name (string), qty (integer), amountUsd (number). Convert IDR prices to USD using 1 USD = 15800 IDR. Context: description="%s". Return ONLY a valid JSON array with no extra text.`, description)
+	parts := []map[string]any{{"text": prompt}}
+	if strings.HasPrefix(invoiceFileKey, "data:image/") {
+		if comma := strings.Index(invoiceFileKey, ","); comma > 0 {
+			meta := invoiceFileKey[5:comma]
+			mime := strings.Split(meta, ";")[0]
+			b64 := invoiceFileKey[comma+1:]
+			parts = append(parts, map[string]any{
+				"inlineData": map[string]any{
+					"mimeType": mime,
+					"data":     b64,
+				},
+			})
+		}
+	}
 	reqBody, _ := json.Marshal(map[string]any{
 		"contents": []map[string]any{
-			{"parts": []map[string]any{{"text": prompt}}},
+			{"parts": parts},
 		},
 	})
-	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=%s", apiKey)
-	resp, err := http.Post(url, "application/json", bytes.NewReader(reqBody))
-	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": "failed calling Gemini OCR"})
-		return
+	client := &http.Client{Timeout: 35 * time.Second}
+	models := []string{"gemini-2.5-flash-lite", "gemini-3.8-flash", "gemini-2.0-flash"}
+	var raw []byte
+	var lastStatus int
+	for _, model := range models {
+		url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", model, apiKey)
+		resp, err := client.Post(url, "application/json", bytes.NewReader(reqBody))
+		if err != nil {
+			lastStatus = 504
+			raw = []byte(err.Error())
+			fmt.Printf("[OCR] %s error: %v\n", model, err)
+			continue
+		}
+		raw, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		lastStatus = resp.StatusCode
+		if resp.StatusCode < 400 {
+			c.JSON(http.StatusOK, gin.H{"ok": true, "model": model, "raw": string(raw)})
+			return
+		}
+		fmt.Printf("[OCR] %s returned %d: %s\n", model, resp.StatusCode, string(raw))
+		if resp.StatusCode != 404 && resp.StatusCode != 429 && resp.StatusCode != 503 {
+			break
+		}
 	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 400 {
-		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("Gemini OCR returned %d", resp.StatusCode)})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"ok": true, "raw": string(raw)})
+	c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("Gemini OCR returned %d", lastStatus), "detail": string(raw)})
 }
 
 func (h *AdminOpsHandler) getAppSetting(ctx context.Context, key, envFallback string) string {
@@ -1968,6 +2098,101 @@ func (h *AdminOpsHandler) UpdateAdminSettings(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed saving googleSheetWebhookUrl"})
 			return
 		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+func (h *AdminOpsHandler) AddPackageItem(c *gin.Context) {
+	pkgID := c.Param("id")
+	var req struct {
+		Name   string  `json:"name" binding:"required,min=1,max=300"`
+		Qty    int     `json:"qty"`
+		Amount float64 `json:"amount"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "item name is required"})
+		return
+	}
+	qty := req.Qty
+	if qty < 1 {
+		qty = 1
+	}
+	amount := req.Amount
+	if amount < 0 {
+		amount = 0
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	var id string
+	if err := h.db.QueryRow(ctx, `
+		INSERT INTO package_items (package_id, name, qty, unit_price_usd)
+		VALUES ($1::uuid, $2, $3, $4)
+		RETURNING id::text
+	`, pkgID, strings.TrimSpace(req.Name), qty, amount).Scan(&id); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to add package item"})
+		return
+	}
+
+	c.JSON(http.StatusCreated, gin.H{"id": id, "name": strings.TrimSpace(req.Name), "qty": qty, "amount": amount})
+}
+
+func (h *AdminOpsHandler) UpdatePackageItem(c *gin.Context) {
+	pkgID := c.Param("id")
+	itemID := c.Param("itemId")
+	var req struct {
+		Name   string  `json:"name" binding:"required,min=1,max=300"`
+		Qty    int     `json:"qty"`
+		Amount float64 `json:"amount"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "item name is required"})
+		return
+	}
+	qty := req.Qty
+	if qty < 1 {
+		qty = 1
+	}
+	amount := req.Amount
+	if amount < 0 {
+		amount = 0
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	ct, err := h.db.Exec(ctx, `
+		UPDATE package_items
+		SET name = $3, qty = $4, unit_price_usd = $5
+		WHERE id = $1::uuid AND package_id = $2::uuid
+	`, itemID, pkgID, strings.TrimSpace(req.Name), qty, amount)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update package item"})
+		return
+	}
+	if ct.RowsAffected() == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "package item not found"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"ok": true, "id": itemID, "name": strings.TrimSpace(req.Name), "qty": qty, "amount": amount})
+}
+
+func (h *AdminOpsHandler) DeletePackageItem(c *gin.Context) {
+	pkgID := c.Param("id")
+	itemID := c.Param("itemId")
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	if _, err := h.db.Exec(ctx, `
+		DELETE FROM package_items
+		WHERE id = $1::uuid AND package_id = $2::uuid
+	`, itemID, pkgID); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete package item"})
+		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{"ok": true})
