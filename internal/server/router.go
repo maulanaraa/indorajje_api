@@ -85,6 +85,7 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 			customerGroup.GET("/assisted-shopping", customer.ListAssistedShopping)
 			customerGroup.POST("/assisted-shopping", customer.CreateAssistedShopping)
 			customerGroup.POST("/assisted-shopping/:id/approve", customer.ApproveAssistedQuote)
+			customerGroup.POST("/assisted-shopping/:id/reject", customer.RejectAssistedQuote)
 
 			customerGroup.GET("/self-shopping", customer.ListSelfShopping)
 			customerGroup.POST("/self-shopping", customer.CreateSelfShopping)

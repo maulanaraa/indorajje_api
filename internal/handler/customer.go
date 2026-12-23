@@ -305,6 +305,8 @@ func (h *CustomerHandler) ApproveAssistedQuote(c *gin.Context) {
 		return
 	}
 
+	_, _ = tx.Exec(ctx, `UPDATE shopping_requests SET status = 'APPROVED', item_status = 'APPROVED' WHERE id = $1 AND user_id = $2`, reqID, userID)
+
 	if err := tx.Commit(ctx); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
 		return
@@ -318,6 +320,29 @@ func (h *CustomerHandler) ApproveAssistedQuote(c *gin.Context) {
 		"amountMvr": amountMvr,
 		"status":    "UNPAID",
 	})
+}
+
+func (h *CustomerHandler) RejectAssistedQuote(c *gin.Context) {
+	userID := c.GetString("userID")
+	reqID := c.Param("id")
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	ct, err := h.db.Exec(ctx, `
+		UPDATE shopping_requests
+		SET status = 'REJECTED', item_status = 'REJECTED'
+		WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL
+	`, reqID, userID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to reject quotation"})
+		return
+	}
+	if ct.RowsAffected() == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "shopping request not found"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "status": "REJECTED"})
 }
 
 // ==================== SELF SHOPPING & PACKAGES ====================
