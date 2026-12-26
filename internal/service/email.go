@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"strings"
 	"time"
 )
 
@@ -28,6 +30,9 @@ func NewEmailService(apiKey, senderEmail, senderName string) *EmailService {
 
 func (s *EmailService) SendTransactional(ctx context.Context, toEmail, toName, subject, htmlContent string) error {
 	if s.apiKey == "" {
+		if strings.EqualFold(os.Getenv("APP_ENV"), "production") {
+			return fmt.Errorf("BREVO_API_KEY is not configured in production")
+		}
 		log.Printf("[EMAIL-DEV] to=%s subject=%q", toEmail, subject)
 		return nil
 	}

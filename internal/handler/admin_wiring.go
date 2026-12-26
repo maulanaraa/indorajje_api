@@ -536,13 +536,81 @@ func (h *AdminWiringHandler) CreateExport(c *gin.Context) {
 
 func (h *AdminWiringHandler) MarkExportDeparted(c *gin.Context) {
 	id := c.Param("id")
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)
 	defer cancel()
 
-	if _, err := h.db.Exec(ctx, `
-		UPDATE shipment_exports SET status = 'SHIPMENTS DEPARTED' WHERE id = $1::uuid
-	`, id); err != nil {
+	tx, err := h.db.Begin(ctx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	defer tx.Rollback(ctx)
+
+	var boxesRaw []byte
+	if err := tx.QueryRow(ctx, `
+		UPDATE shipment_exports
+		SET status = 'SHIPMENTS DEPARTED'
+		WHERE id = $1::uuid
+		RETURNING COALESCE(boxes, '[]'::jsonb)
+	`, id).Scan(&boxesRaw); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed updating export"})
+		return
+	}
+
+	var boxes []struct {
+		Shipments []struct {
+			ID         string `json:"id"`
+			ShipmentNo string `json:"shipmentNo"`
+		} `json:"shipments"`
+	}
+	if err := json.Unmarshal(boxesRaw, &boxes); err == nil {
+		var shpIDs []string
+		var shpNos []string
+		for _, b := range boxes {
+			for _, s := range b.Shipments {
+				if strings.TrimSpace(s.ID) != "" {
+					shpIDs = append(shpIDs, strings.TrimSpace(s.ID))
+				}
+				if strings.TrimSpace(s.ShipmentNo) != "" {
+					shpNos = append(shpNos, strings.TrimSpace(s.ShipmentNo))
+				}
+			}
+		}
+		if len(shpIDs) > 0 || len(shpNos) > 0 {
+			rows, err := tx.Query(ctx, `
+				UPDATE shipments
+				SET status = 'SHIPPED'
+				WHERE payment_status = 'PAID'
+				  AND status NOT IN ('CANCELLED', 'DELIVERED')
+				  AND deleted_at IS NULL
+				  AND (id::text = ANY($1::text[]) OR shipment_no = ANY($2::text[]))
+				RETURNING id
+			`, shpIDs, shpNos)
+			if err == nil {
+				var updatedIDs []string
+				for rows.Next() {
+					var sid string
+					if rows.Scan(&sid) == nil {
+						updatedIDs = append(updatedIDs, sid)
+					}
+				}
+				rows.Close()
+				if len(updatedIDs) > 0 {
+					_, _ = tx.Exec(ctx, `
+						UPDATE packages p
+						SET status = 'SHIPPED'
+						FROM shipment_packages sp
+						WHERE sp.package_id = p.id
+						  AND sp.shipment_id::text = ANY($1::text[])
+						  AND p.status != 'DELIVERED'
+					`, updatedIDs)
+				}
+			}
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"status": "SHIPMENTS DEPARTED"})
@@ -617,7 +685,13 @@ func (h *AdminWiringHandler) ListPickups(c *gin.Context) {
 		       COALESCE(u.email, ''), COALESCE(u.phone, ''),
 		       sp.vendor, sp.location, sp.status, sp.created_at
 		FROM shopping_pickups sp
-		LEFT JOIN users u ON LOWER(u.name) = LOWER(sp.customer_name)
+		LEFT JOIN LATERAL (
+			SELECT suite_no, email, phone FROM users
+			WHERE (sp.user_id IS NOT NULL AND id = sp.user_id)
+			   OR (sp.user_id IS NULL AND LOWER(name) = LOWER(sp.customer_name) AND deleted_at IS NULL)
+			ORDER BY created_at DESC
+			LIMIT 1
+		) u ON TRUE
 		ORDER BY sp.created_at DESC
 		LIMIT 100
 	`)
@@ -654,6 +728,8 @@ func (h *AdminWiringHandler) CreatePickup(c *gin.Context) {
 	var req struct {
 		OrderNo      string `json:"orderNo" binding:"required,min=2,max=60"`
 		CustomerName string `json:"customerName" binding:"required,min=2,max=100"`
+		UserID       string `json:"userId"`
+		SuiteNo      string `json:"suiteNo"`
 		Vendor       string `json:"vendor"`
 		Location     string `json:"location"`
 	}
@@ -665,12 +741,23 @@ func (h *AdminWiringHandler) CreatePickup(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
+	var resolvedUserID *string
+	if strings.TrimSpace(req.UserID) != "" {
+		uid := strings.TrimSpace(req.UserID)
+		resolvedUserID = &uid
+	} else if strings.TrimSpace(req.SuiteNo) != "" {
+		var uid string
+		if h.db.QueryRow(ctx, `SELECT id::text FROM users WHERE suite_no = $1 AND deleted_at IS NULL LIMIT 1`, strings.TrimSpace(req.SuiteNo)).Scan(&uid) == nil {
+			resolvedUserID = &uid
+		}
+	}
+
 	var id string
 	if err := h.db.QueryRow(ctx, `
-		INSERT INTO shopping_pickups (order_no, customer_name, vendor, location, status)
-		VALUES ($1, $2, $3, $4, 'SCHEDULED')
+		INSERT INTO shopping_pickups (order_no, customer_name, user_id, vendor, location, status)
+		VALUES ($1, $2, $3::uuid, $4, $5, 'SCHEDULED')
 		RETURNING id::text
-	`, strings.TrimSpace(req.OrderNo), strings.TrimSpace(req.CustomerName),
+	`, strings.TrimSpace(req.OrderNo), strings.TrimSpace(req.CustomerName), resolvedUserID,
 		strings.TrimSpace(req.Vendor), strings.TrimSpace(req.Location)).Scan(&id); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed creating pickup"})
 		return
@@ -714,7 +801,13 @@ func (h *AdminWiringHandler) GetPickupDetail(c *gin.Context) {
 		       COALESCE(u.email, ''), COALESCE(u.phone, ''),
 		       sp.vendor, sp.location, sp.status, sp.created_at
 		FROM shopping_pickups sp
-		LEFT JOIN users u ON LOWER(u.name) = LOWER(sp.customer_name)
+		LEFT JOIN LATERAL (
+			SELECT suite_no, email, phone FROM users
+			WHERE (sp.user_id IS NOT NULL AND id = sp.user_id)
+			   OR (sp.user_id IS NULL AND LOWER(name) = LOWER(sp.customer_name) AND deleted_at IS NULL)
+			ORDER BY created_at DESC
+			LIMIT 1
+		) u ON TRUE
 		WHERE sp.id = $1::uuid
 	`, id).Scan(&r.ID, &r.OrderNo, &r.CustomerName, &r.SuiteNo, &r.CustomerEmail, &r.CustomerPhone,
 		&r.Vendor, &r.Location, &r.Status, &r.CreatedAt)
@@ -929,7 +1022,7 @@ func (h *AdminWiringHandler) ExportRedboxManifestCSV(c *gin.Context) {
 		); err != nil {
 			continue
 		}
-		_ = w.Write([]string{
+		_ = w.Write(sanitizeCSVRow([]string{
 			refNo,
 			medium,
 			content,
@@ -949,7 +1042,7 @@ func (h *AdminWiringHandler) ExportRedboxManifestCSV(c *gin.Context) {
 			recvLoc,
 			recvAddr,
 			recvPost,
-		})
+		}))
 	}
 	w.Flush()
 

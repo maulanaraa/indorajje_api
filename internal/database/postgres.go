@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"os"
 	"strings"
 	"time"
 
@@ -21,7 +22,11 @@ func NewPostgresPool(ctx context.Context, databaseURL string, maxConns int32) (*
 	}
 
 	cfg.MaxConns = maxConns
-	cfg.MinConns = 1
+	if os.Getenv("VERCEL") != "" || strings.Contains(databaseURL, "pooler.supabase.com") || strings.Contains(databaseURL, ":6543") {
+		cfg.MinConns = 0
+	} else {
+		cfg.MinConns = 1
+	}
 	cfg.MaxConnLifetime = 30 * time.Minute
 	cfg.MaxConnIdleTime = 5 * time.Minute
 

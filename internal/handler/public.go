@@ -167,15 +167,28 @@ func (h *PublicHandler) TrackShipment(c *gin.Context) {
 			fresh, _ = h.tracking.Fetch17Track(ctx, courierAwb)
 		}
 		if len(fresh) > 0 {
-			for _, f := range fresh {
-				_, _ = h.db.Exec(ctx, `
-					INSERT INTO tracking_events (shipment_id, timestamp_utc, location, status, description, source)
-					SELECT $1, $2, $3, $4, $5, $6
-					WHERE NOT EXISTS (
-						SELECT 1 FROM tracking_events WHERE shipment_id = $1 AND timestamp_utc = $2 AND description = $5
-					)
-				`, shipmentID, f.Timestamp, f.Location, f.Status, f.Description, f.Source)
+			timestamps := make([]time.Time, len(fresh))
+			locations := make([]string, len(fresh))
+			statuses := make([]string, len(fresh))
+			descriptions := make([]string, len(fresh))
+			sources := make([]string, len(fresh))
+			for i, f := range fresh {
+				timestamps[i] = f.Timestamp
+				locations[i] = f.Location
+				statuses[i] = f.Status
+				descriptions[i] = f.Description
+				sources[i] = f.Source
 			}
+			_, _ = h.db.Exec(ctx, `
+				INSERT INTO tracking_events (shipment_id, timestamp_utc, location, status, description, source)
+				SELECT $1::uuid, t.ts, t.loc, t.st, t.descr, t.src
+				FROM UNNEST($2::timestamptz[], $3::text[], $4::text[], $5::text[], $6::text[])
+				     AS t(ts, loc, st, descr, src)
+				WHERE NOT EXISTS (
+					SELECT 1 FROM tracking_events te
+					WHERE te.shipment_id = $1::uuid AND te.timestamp_utc = t.ts AND te.description = t.descr
+				)
+			`, shipmentID, timestamps, locations, statuses, descriptions, sources)
 			checkpoints, latestSync, _ = loadEvents()
 			if len(checkpoints) > 0 {
 				currentStatus = checkpoints[0].Status

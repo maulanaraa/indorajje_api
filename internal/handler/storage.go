@@ -3,6 +3,7 @@ package handler
 import (
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -80,6 +81,10 @@ func (h *StorageHandler) PresignUpload(c *gin.Context) {
 	}
 
 	if !h.r2.IsConfigured() {
+		if strings.EqualFold(os.Getenv("APP_ENV"), "production") {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "storage service is not configured"})
+			return
+		}
 		c.JSON(http.StatusOK, gin.H{
 			"objectKey": objectKey,
 			"uploadUrl": "",

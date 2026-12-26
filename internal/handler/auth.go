@@ -109,32 +109,42 @@ func (h *AuthHandler) Register(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
-	tx, err := h.db.Begin(ctx)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
-		return
-	}
-	defer tx.Rollback(ctx)
-
-	suiteNo := generateSuiteCode()
-
+	var tx pgx.Tx
 	var user authUserDTO
-	err = tx.QueryRow(ctx, `
-		INSERT INTO users (suite_no, name, email, phone, password_hash, role)
-		VALUES ($1, $2, $3, $4, $5, 'CUSTOMER')
-		RETURNING id::text, suite_no, name, email, phone, role, verified
-	`, suiteNo, strings.TrimSpace(req.Name), email, strings.TrimSpace(req.Phone), string(hash)).Scan(
-		&user.ID, &user.SuiteNo, &user.Name, &user.Email, &user.Phone, &user.Role, &user.Verified,
-	)
-	if err != nil {
+	for attempt := 0; attempt < 5; attempt++ {
+		tx, err = h.db.Begin(ctx)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+			return
+		}
+		suiteNo := generateSuiteCode()
+		err = tx.QueryRow(ctx, `
+			INSERT INTO users (suite_no, name, email, phone, password_hash, role)
+			VALUES ($1, $2, $3, $4, $5, 'CUSTOMER')
+			RETURNING id::text, suite_no, name, email, phone, role, verified
+		`, suiteNo, strings.TrimSpace(req.Name), email, strings.TrimSpace(req.Phone), string(hash)).Scan(
+			&user.ID, &user.SuiteNo, &user.Name, &user.Email, &user.Phone, &user.Role, &user.Verified,
+		)
+		if err == nil {
+			break
+		}
+		_ = tx.Rollback(ctx)
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			if strings.Contains(strings.ToLower(pgErr.ConstraintName), "suite") {
+				continue
+			}
 			c.JSON(http.StatusConflict, gin.H{"error": "email already registered"})
 			return
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create account"})
 		return
 	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to allocate unique suite code"})
+		return
+	}
+	defer tx.Rollback(ctx)
 
 	_, _ = tx.Exec(ctx, `
 		INSERT INTO notifications (user_id, title, body, href)
@@ -253,14 +263,27 @@ func (h *AuthHandler) Refresh(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
+	tx, err := h.db.Begin(ctx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	defer tx.Rollback(ctx)
+
 	tokenHash := hashToken(req.RefreshToken)
 	var user authUserDTO
 	var active bool
-	err := h.db.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
+		WITH revoked_tok AS (
+			UPDATE refresh_tokens
+			SET revoked = TRUE
+			WHERE token_hash = $1 AND revoked = FALSE AND expires_at > NOW()
+			RETURNING user_id
+		)
 		SELECT u.id::text, u.suite_no, u.name, u.email, u.phone, u.role, u.verified, u.active
-		FROM refresh_tokens rt
+		FROM revoked_tok rt
 		JOIN users u ON u.id = rt.user_id
-		WHERE rt.token_hash = $1 AND rt.revoked = FALSE AND rt.expires_at > NOW() AND u.deleted_at IS NULL
+		WHERE u.deleted_at IS NULL
 	`, tokenHash).Scan(
 		&user.ID, &user.SuiteNo, &user.Name, &user.Email, &user.Phone, &user.Role, &user.Verified, &active,
 	)
@@ -273,13 +296,21 @@ func (h *AuthHandler) Refresh(c *gin.Context) {
 		return
 	}
 
-	accessToken, err := h.signAccessToken(user)
+	accessToken, refreshToken, err := h.issueTokens(ctx, tx, user)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to sign token"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to issue tokens"})
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"accessToken": accessToken, "user": user})
+	c.JSON(http.StatusOK, gin.H{
+		"accessToken":  accessToken,
+		"refreshToken": refreshToken,
+		"user":         user,
+	})
 }
 
 func (h *AuthHandler) Logout(c *gin.Context) {
@@ -711,4 +742,94 @@ func randomHex(nBytes int) (string, error) {
 func hashToken(raw string) string {
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:])
+}
+
+func (h *AuthHandler) SendEmailVerificationCode(c *gin.Context) {
+	userID := c.GetString("userID")
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	var email, name string
+	var verified bool
+	if err := h.db.QueryRow(ctx, `
+		SELECT email, name, verified FROM users WHERE id = $1::uuid AND deleted_at IS NULL
+	`, userID).Scan(&email, &name, &verified); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
+		return
+	}
+	if verified {
+		c.JSON(http.StatusOK, gin.H{"verified": true, "message": "email already verified"})
+		return
+	}
+
+	n, err := rand.Int(rand.Reader, big.NewInt(1000000))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate code"})
+		return
+	}
+	code := fmt.Sprintf("%06d", n.Int64())
+
+	if _, err := h.db.Exec(ctx, `
+		INSERT INTO email_verifications (user_id, token_hash, expires_at)
+		VALUES ($1::uuid, $2, NOW() + INTERVAL '15 minutes')
+	`, userID, hashToken(code)); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+
+	body := fmt.Sprintf(
+		"<p>Hi %s,</p><p>Your IndoRaajje email verification code is:</p><h2 style=\"letter-spacing:4px\">%s</h2><p>This code expires in 15 minutes.</p>",
+		html.EscapeString(name), code,
+	)
+	_ = h.email.SendTransactional(ctx, email, name, "IndoRaajje Email Verification Code", body)
+
+	c.JSON(http.StatusOK, gin.H{"sent": true, "message": "verification code sent to " + email})
+}
+
+func (h *AuthHandler) ConfirmEmailVerificationCode(c *gin.Context) {
+	userID := c.GetString("userID")
+	var req struct {
+		Code string `json:"code" binding:"required,len=6"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "6-digit verification code is required"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	tx, err := h.db.Begin(ctx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	defer tx.Rollback(ctx)
+
+	var evID string
+	err = tx.QueryRow(ctx, `
+		SELECT id::text FROM email_verifications
+		WHERE user_id = $1::uuid AND token_hash = $2 AND verified_at IS NULL AND expires_at > NOW()
+		ORDER BY created_at DESC
+		LIMIT 1
+	`, userID, hashToken(strings.TrimSpace(req.Code))).Scan(&evID)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid or expired verification code"})
+		return
+	}
+
+	if _, err := tx.Exec(ctx, `UPDATE email_verifications SET verified_at = NOW() WHERE id = $1::uuid`, evID); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	if _, err := tx.Exec(ctx, `UPDATE users SET verified = TRUE WHERE id = $1::uuid`, userID); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"verified": true})
 }

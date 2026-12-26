@@ -78,3 +78,28 @@ func TestCheckoutShipment_PayloadValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateCourierDestination(t *testing.T) {
+	tests := []struct {
+		courier string
+		country string
+		wantErr bool
+	}{
+		{"REDBOX", "MV", false},
+		{"REDBOX", "Maldives", false},
+		{"REDBOX", "MY", true},
+		{"GOORITA", "AU", false},
+		{"GOORITA", "Australia", false},
+		{"GOORITA", "SG", true},
+		{"DHL", "MY", false},
+		{"EMS", "JP", false},
+	}
+
+	for _, tc := range tests {
+		err := validateCourierDestination(tc.courier, tc.country)
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("validateCourierDestination(%q, %q) err = %v, wantErr = %v",
+				tc.courier, tc.country, err, tc.wantErr)
+		}
+	}
+}

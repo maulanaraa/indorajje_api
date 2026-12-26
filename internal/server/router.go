@@ -18,6 +18,7 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 	}
 
 	router := gin.New()
+	_ = router.SetTrustedProxies([]string{"127.0.0.1", "::1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"})
 	router.Use(gin.Recovery())
 	router.Use(gin.Logger())
 	router.Use(middleware.StrictCORS(cfg.CORSAllowedOrigins))
@@ -38,7 +39,7 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 	storage.SetDB(dbPool)
 	pub := handler.NewPublicHandler(dbPool, trackSvc)
 
-	publicRateLimit := middleware.RateLimitByIP(30, time.Minute)
+	publicRateLimit := middleware.RateLimitByIPWithRedis(30, time.Minute, cfg.RedisURL)
 
 	router.GET("/healthz", health.Check)
 
@@ -97,6 +98,10 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 
 			customerGroup.GET("/invoices", customer.ListInvoices)
 			customerGroup.POST("/invoices/:id/pay", customer.SubmitPaymentProof)
+
+			customerGroup.PATCH("/profile", customer.UpdateProfile)
+			customerGroup.POST("/verify-email/send", auth.SendEmailVerificationCode)
+			customerGroup.POST("/verify-email/confirm", auth.ConfirmEmailVerificationCode)
 		}
 
 		storageGroup := v1.Group("/storage")
@@ -108,6 +113,7 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 
 		// Admin panel routes: ADMIN can read (GET) & create (POST), but CANNOT edit (PUT/PATCH) or delete (DELETE).
 		// Only SUPER_ADMIN has full edit/delete & staff management permissions.
+		superOnly := middleware.RequireAuth(cfg.JWTAccessSecret, "SUPER_ADMIN")
 		adminGroup := v1.Group("/admin")
 		adminGroup.Use(middleware.RequireAuth(cfg.JWTAccessSecret, "ADMIN", "SUPER_ADMIN"))
 		adminGroup.Use(middleware.EnforceAdminWriteRules())
@@ -121,7 +127,7 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 			adminGroup.POST("/packages/:id/charges", adminWiring.AddPackageCharge)
 			adminGroup.POST("/packages/:id/logs", adminWiring.AddPackageLog)
 			adminGroup.POST("/packages", adminOps.CreatePackage)
-			adminGroup.POST("/packages/:id/update", adminOps.UpdatePackageInfo)
+			adminGroup.POST("/packages/:id/update", superOnly, adminOps.UpdatePackageInfo)
 			adminGroup.POST("/packages/:id/ocr-items", adminOps.GeneratePackageItemsOCR)
 			adminGroup.POST("/packages/:id/items", adminOps.AddPackageItem)
 			adminGroup.PATCH("/packages/:id/items/:itemId", adminOps.UpdatePackageItem)
@@ -135,7 +141,7 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 			adminGroup.GET("/shopping", adminOps.ListShopping)
 			adminGroup.GET("/shopping/:id", adminOps.GetShoppingDetail)
 			adminGroup.POST("/shopping/:id/quote", adminOps.SendQuotation)
-			adminGroup.POST("/shopping/:id/update-item", adminOps.UpdateShoppingItem)
+			adminGroup.POST("/shopping/:id/update-item", superOnly, adminOps.UpdateShoppingItem)
 			adminGroup.PATCH("/shopping/:id/order-status", adminOps.UpdateShoppingOrderStatus)
 			adminGroup.POST("/shopping/:id/reject", adminOps.RejectShopping)
 			adminGroup.POST("/shopping/:id/complete", adminOps.CompleteShopping)
@@ -143,12 +149,16 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 			adminGroup.POST("/shopping/:id/sync-sheet", adminOps.SyncShoppingToSheet)
 			adminGroup.POST("/shopping/:id/map-items", adminOps.MapShoppingItems)
 
-			adminGroup.POST("/invoices/:id/approve", adminOps.ApproveInvoicePayment)
+			adminGroup.POST("/invoices/:id/approve", superOnly, adminOps.ApproveInvoicePayment)
 
 			adminGroup.GET("/shipments", adminOps.ListShipments)
+			adminGroup.POST("/shipments", adminOps.CreateShipment)
 			adminGroup.GET("/shipments/:id", adminOps.GetShipmentDetail)
-			adminGroup.POST("/shipments/:id/update", adminOps.UpdateShipmentInfo)
-			adminGroup.POST("/shipments/:id/raise-invoice", adminOps.RaiseShipmentInvoice)
+			adminGroup.POST("/shipments/:id/update", superOnly, adminOps.UpdateShipmentInfo)
+			adminGroup.POST("/shipments/:id/raise-invoice", superOnly, adminOps.RaiseShipmentInvoice)
+			adminGroup.POST("/shipments/:id/mark-ready", adminOps.MarkShipmentReady)
+			adminGroup.POST("/shipments/:id/depart", superOnly, adminOps.DepartShipment)
+			adminGroup.POST("/shipments/:id/discard", superOnly, adminOps.DiscardShipment)
 			adminGroup.GET("/shipments/:id/logs", adminWiring.GetShipmentLogs)
 			adminGroup.POST("/shipments/:id/logs", adminWiring.AddShipmentLog)
 			adminGroup.POST("/shipments/:id/photos", adminOps.AddShipmentPhoto)
@@ -156,6 +166,8 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 
 			adminGroup.GET("/customers", adminOps.ListCustomers)
 			adminGroup.POST("/customers", adminOps.CreateCustomer)
+			adminGroup.POST("/customers/:id/toggle-verified", adminOps.ToggleCustomerVerified)
+			adminGroup.POST("/customers/:id/resend-verify", adminOps.ResendCustomerVerifyEmail)
 			adminGroup.POST("/customers/:id/addresses", adminOps.AddCustomerAddress)
 			adminGroup.GET("/racks", adminOps.ListRacks)
 			adminGroup.POST("/racks", adminOps.CreateRack)
@@ -175,7 +187,7 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 			adminGroup.GET("/exports/:id", adminWiring.GetExportDetail)
 			adminGroup.PUT("/exports/:id", adminWiring.UpdateExport)
 			adminGroup.POST("/exports", adminWiring.CreateExport)
-			adminGroup.POST("/exports/:id/departed", adminWiring.MarkExportDeparted)
+			adminGroup.POST("/exports/:id/departed", superOnly, adminWiring.MarkExportDeparted)
 			adminGroup.GET("/pickups", adminWiring.ListPickups)
 			adminGroup.GET("/pickups/:id", adminWiring.GetPickupDetail)
 			adminGroup.POST("/pickups", adminWiring.CreatePickup)
@@ -185,9 +197,9 @@ func SetupRouter(cfg config.Config, dbPool *pgxpool.Pool) *gin.Engine {
 			adminGroup.GET("/reports/:type", adminOps.ExportReportCSV)
 
 			adminGroup.GET("/users", adminUsers.ListStaff)
-			adminGroup.POST("/users", middleware.RequireAuth(cfg.JWTAccessSecret, "SUPER_ADMIN"), adminUsers.CreateStaff)
-			adminGroup.GET("/settings", middleware.RequireAuth(cfg.JWTAccessSecret, "SUPER_ADMIN"), adminOps.GetAdminSettings)
-			adminGroup.POST("/settings", middleware.RequireAuth(cfg.JWTAccessSecret, "SUPER_ADMIN"), adminOps.UpdateAdminSettings)
+			adminGroup.POST("/users", superOnly, adminUsers.CreateStaff)
+			adminGroup.GET("/settings", superOnly, adminOps.GetAdminSettings)
+			adminGroup.POST("/settings", superOnly, adminOps.UpdateAdminSettings)
 		}
 	}
 

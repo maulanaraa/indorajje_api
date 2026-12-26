@@ -39,7 +39,11 @@ func StrictCORS(allowedOrigins []string) gin.HandlerFunc {
 
 func RequestTimeout(d time.Duration) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		ctx, cancel := context.WithTimeout(c.Request.Context(), d)
+		timeout := d
+		if strings.HasSuffix(c.Request.URL.Path, "/ocr-items") && timeout < 45*time.Second {
+			timeout = 45 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
 		defer cancel()
 		c.Request = c.Request.WithContext(ctx)
 		c.Next()

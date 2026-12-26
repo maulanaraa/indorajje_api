@@ -1,6 +1,7 @@
 package config
 
 import (
+	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -54,7 +55,7 @@ func Load() Config {
 		}
 	}
 
-	return Config{
+	cfg := Config{
 		AppEnv:                 getEnv("APP_ENV", "development"),
 		AppBaseURL:             strings.TrimRight(getEnv("APP_BASE_URL", "http://localhost:3000"), "/"),
 		Port:                   getEnv("PORT", "8080"),
@@ -80,6 +81,14 @@ func Load() Config {
 		DHLAPIKey:              os.Getenv("DHL_API_KEY"),
 		Track17APIKey:          os.Getenv("TRACK17_API_KEY"),
 	}
+
+	if strings.EqualFold(cfg.AppEnv, "production") {
+		if strings.TrimSpace(cfg.JWTAccessSecret) == "" || cfg.JWTAccessSecret == "dev-access-secret-change-in-prod" {
+			log.Fatalf("JWT_ACCESS_SECRET must be set to a non-default secret in production")
+		}
+	}
+
+	return cfg
 }
 
 func getEnv(key, fallback string) string {

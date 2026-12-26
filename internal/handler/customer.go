@@ -11,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -301,6 +302,15 @@ func (h *CustomerHandler) ApproveAssistedQuote(c *gin.Context) {
 		RETURNING id::text
 	`, invoiceNo, userID, reqID, amountIdr, amountUsd, amountMvr, idemPtr).Scan(&invID)
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if idemKey != "" && errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			_ = tx.Rollback(ctx)
+			var existingInvNo string
+			if qErr := h.db.QueryRow(ctx, `SELECT invoice_no FROM invoices WHERE idempotency_key = $1`, idemKey).Scan(&existingInvNo); qErr == nil {
+				c.JSON(http.StatusOK, gin.H{"invoiceNo": existingInvNo, "idempotent": true})
+				return
+			}
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create invoice"})
 		return
 	}
@@ -332,14 +342,14 @@ func (h *CustomerHandler) RejectAssistedQuote(c *gin.Context) {
 	ct, err := h.db.Exec(ctx, `
 		UPDATE shopping_requests
 		SET status = 'REJECTED', item_status = 'REJECTED'
-		WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL
+		WHERE id = $1::uuid AND user_id = $2::uuid AND status IN ('PENDING_QUOTE', 'QUOTED') AND deleted_at IS NULL
 	`, reqID, userID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to reject quotation"})
 		return
 	}
 	if ct.RowsAffected() == 0 {
-		c.JSON(http.StatusNotFound, gin.H{"error": "shopping request not found"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "shopping request not found or cannot be rejected after approval/payment"})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "status": "REJECTED"})
@@ -531,6 +541,35 @@ func (h *CustomerHandler) ListPackages(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"packages": items})
 }
 
+func validateUploadedFileKey(raw string) (string, error) {
+	key := strings.TrimSpace(raw)
+	if key == "" {
+		return "", errors.New("fileKey is required")
+	}
+	lower := strings.ToLower(key)
+	if strings.HasPrefix(lower, "data:") {
+		if len(key) > 2_800_000 {
+			return "", errors.New("inline file exceeds 2MB limit; please upload via storage presigned URL")
+		}
+		if !strings.HasPrefix(lower, "data:image/jpeg;base64,") &&
+			!strings.HasPrefix(lower, "data:image/png;base64,") &&
+			!strings.HasPrefix(lower, "data:application/pdf;base64,") {
+			return "", errors.New("file must be JPG, PNG, or PDF")
+		}
+		return key, nil
+	}
+	if strings.HasSuffix(lower, ".svg") || strings.HasSuffix(lower, ".html") || strings.HasSuffix(lower, ".htm") || strings.HasSuffix(lower, ".js") {
+		return "", errors.New("unsupported or unsafe file type")
+	}
+	if !strings.HasSuffix(lower, ".pdf") &&
+		!strings.HasSuffix(lower, ".jpg") &&
+		!strings.HasSuffix(lower, ".jpeg") &&
+		!strings.HasSuffix(lower, ".png") {
+		return "", errors.New("file must be JPG, PNG, or PDF")
+	}
+	return key, nil
+}
+
 func (h *CustomerHandler) UploadPackageInvoice(c *gin.Context) {
 	userID := c.GetString("userID")
 	pkgID := c.Param("id")
@@ -541,9 +580,9 @@ func (h *CustomerHandler) UploadPackageInvoice(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "fileKey is required"})
 		return
 	}
-	key := strings.TrimSpace(req.FileKey)
-	if key == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "fileKey is required"})
+	key, err := validateUploadedFileKey(req.FileKey)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
@@ -555,14 +594,14 @@ func (h *CustomerHandler) UploadPackageInvoice(c *gin.Context) {
 		SET invoice_file_key = $3,
 		    invoice_verify_status = 'PENDING_REVIEW',
 		    status = 'IN_REVIEW'
-		WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL
+		WHERE id = $1::uuid AND user_id = $2::uuid AND status IN ('DRAFT', 'ACTION_REQUIRED', 'IN_REVIEW') AND deleted_at IS NULL
 	`, pkgID, userID, key)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save invoice"})
 		return
 	}
 	if tag.RowsAffected() == 0 {
-		c.JSON(http.StatusNotFound, gin.H{"error": "package not found"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "package not found or invoice upload is not allowed in current status"})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "status": "IN_REVIEW", "fileKey": key})
@@ -575,7 +614,7 @@ func (h *CustomerHandler) CheckoutShipment(c *gin.Context) {
 	idemKey := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
 	var req struct {
 		AddressID      string   `json:"addressId" binding:"required"`
-		Courier        string   `json:"courier" binding:"required,oneof=DHL EMS GOORITA REDBOX"`
+		Courier        string   `json:"courier" binding:"required,oneof=DHL EMS GOORITA REDBOX INDORAAJJE_EXPRESS INDORAAJJE_REGULAR INDORAAJJE_PRIORITY"`
 		PackageIDs     []string `json:"packageIds" binding:"required,min=1,max=50"`
 		ShippingFeeUsd float64  `json:"shippingFeeUsd" binding:"required,gt=0"`
 	}
@@ -679,8 +718,17 @@ func (h *CustomerHandler) CheckoutShipment(c *gin.Context) {
 	}
 	trackingCode := fmt.Sprintf("%s-%03d-%03d", courierPrefix, (shpSeq/1000)%1000+100, shpSeq%1000)
 	invoiceNo := fmt.Sprintf("INV-%s-%03d", now.Format("0601"), invSeq)
+	if err := validateCourierDestination(req.Courier, toCountry); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
 	idrRate, mvrRate := loadActiveCurrencyRates(ctx, h.db)
-	verifiedFeeUsd := resolveServerShippingFeeUsd(ctx, tx, toCountry, req.Courier, totalWeight, idrRate, req.ShippingFeeUsd)
+	verifiedFeeUsd, err := resolveServerShippingFeeUsd(ctx, tx, toCountry, req.Courier, totalWeight, idrRate)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	amountIdr, amountUsd, amountMvr := lockCurrenciesFromUsdWithRates(verifiedFeeUsd, idrRate, mvrRate)
 
 	var idemPtr *string
@@ -699,6 +747,15 @@ func (h *CustomerHandler) CheckoutShipment(c *gin.Context) {
 	`, shipmentNo, trackingCode, userID, req.AddressID, req.Courier, toCountry,
 		math.Round(totalWeight*100)/100, amountUsd, idemPtr).Scan(&shipmentID)
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if idemKey != "" && errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			_ = tx.Rollback(ctx)
+			var existingNo string
+			if qErr := h.db.QueryRow(ctx, `SELECT shipment_no FROM shipments WHERE idempotency_key = $1`, idemKey).Scan(&existingNo); qErr == nil {
+				c.JSON(http.StatusOK, gin.H{"shipmentNo": existingNo, "idempotent": true})
+				return
+			}
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create shipment"})
 		return
 	}
@@ -747,6 +804,22 @@ func (h *CustomerHandler) CheckoutShipment(c *gin.Context) {
 	})
 }
 
+func validateCourierDestination(courier, toCountry string) error {
+	c := strings.ToUpper(strings.TrimSpace(courier))
+	dest := strings.ToUpper(strings.TrimSpace(toCountry))
+	switch c {
+	case "REDBOX":
+		if dest != "MV" && dest != "MALDIVES" {
+			return fmt.Errorf("REDBOX courier is only available for Maldives (MV)")
+		}
+	case "GOORITA", "INDORAAJJE_PRIORITY":
+		if dest != "AU" && dest != "AUSTRALIA" {
+			return fmt.Errorf("%s courier is only available for Australia (AU)", c)
+		}
+	}
+	return nil
+}
+
 func resolveServerShippingFeeUsd(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -754,8 +827,7 @@ func resolveServerShippingFeeUsd(
 	courier string,
 	totalWeight float64,
 	idrRate float64,
-	fallbackUsd float64,
-) float64 {
+) (float64, error) {
 	if idrRate <= 0 {
 		idrRate = 15800
 	}
@@ -773,7 +845,7 @@ func resolveServerShippingFeeUsd(
 		         weight_kg ASC
 	`, courier, strings.TrimSpace(toCountry))
 	if err != nil {
-		return fallbackUsd
+		return 0, fmt.Errorf("failed loading shipping tariff")
 	}
 	defer rows.Close()
 
@@ -793,7 +865,7 @@ func resolveServerShippingFeeUsd(
 		}
 	}
 	if len(list) == 0 {
-		return fallbackUsd
+		return 0, fmt.Errorf("shipping tariff is not available for %s via %s", strings.TrimSpace(toCountry), strings.ToUpper(strings.TrimSpace(courier)))
 	}
 
 	// 1. Prefer explicit band_start_kg / band_end_kg range match
@@ -801,9 +873,9 @@ func resolveServerShippingFeeUsd(
 		if r.startKg != nil && w >= *r.startKg && (r.endKg == nil || w <= *r.endKg) {
 			usd := r.priceIdr / idrRate
 			if r.isFlat {
-				return math.Round(usd*100) / 100
+				return math.Round(usd*100) / 100, nil
 			}
-			return math.Round((usd*math.Max(w, 1))*100) / 100
+			return math.Round((usd*math.Max(w, 1))*100) / 100, nil
 		}
 	}
 
@@ -811,7 +883,7 @@ func resolveServerShippingFeeUsd(
 	for _, r := range list {
 		if r.weightKg >= w {
 			usd := r.priceIdr / idrRate
-			return math.Round(usd*100) / 100
+			return math.Round(usd*100) / 100, nil
 		}
 	}
 
@@ -826,7 +898,11 @@ func resolveServerShippingFeeUsd(
 			baseIdr = (last.priceIdr / last.weightKg) * w
 		}
 	}
-	return math.Round((baseIdr/idrRate)*100) / 100
+	usd := math.Round((baseIdr/idrRate)*100) / 100
+	if usd <= 0 {
+		return 0, fmt.Errorf("invalid shipping tariff")
+	}
+	return usd, nil
 }
 
 func (h *CustomerHandler) ListShipments(c *gin.Context) {
@@ -940,15 +1016,9 @@ func (h *CustomerHandler) SubmitPaymentProof(c *gin.Context) {
 		return
 	}
 
-	lowerKey := strings.ToLower(req.ProofFileKey)
-	if !strings.HasSuffix(lowerKey, ".pdf") &&
-		!strings.HasSuffix(lowerKey, ".jpg") &&
-		!strings.HasSuffix(lowerKey, ".jpeg") &&
-		!strings.HasSuffix(lowerKey, ".png") &&
-		!strings.HasPrefix(lowerKey, "data:image/jpeg") &&
-		!strings.HasPrefix(lowerKey, "data:image/png") &&
-		!strings.HasPrefix(lowerKey, "data:application/pdf") {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "payment proof must be JPG, PNG, or PDF"})
+	cleanKey, err := validateUploadedFileKey(req.ProofFileKey)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
@@ -959,7 +1029,7 @@ func (h *CustomerHandler) SubmitPaymentProof(c *gin.Context) {
 		UPDATE invoices
 		SET proof_file_key = $1, status = 'PENDING_APPROVAL'
 		WHERE id = $2 AND user_id = $3 AND status IN ('UNPAID', 'REJECTED')
-	`, strings.TrimSpace(req.ProofFileKey), invID, userID)
+	`, cleanKey, invID, userID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
 		return
@@ -970,4 +1040,46 @@ func (h *CustomerHandler) SubmitPaymentProof(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"status": "PENDING_APPROVAL", "message": "payment proof submitted for admin approval"})
+}
+
+func (h *CustomerHandler) UpdateProfile(c *gin.Context) {
+	userID := c.GetString("userID")
+	var req struct {
+		Name  string `json:"name" binding:"required,min=2,max=120"`
+		Phone string `json:"phone" binding:"max=40"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "name must be 2-120 characters"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	name := strings.TrimSpace(req.Name)
+	phone := strings.TrimSpace(req.Phone)
+
+	var out struct {
+		ID       string `json:"id"`
+		SuiteNo  string `json:"suiteNo"`
+		Name     string `json:"name"`
+		Email    string `json:"email"`
+		Phone    string `json:"phone"`
+		Role     string `json:"role"`
+		Verified bool   `json:"verified"`
+	}
+	err := h.db.QueryRow(ctx, `
+		UPDATE users
+		SET name = $2, phone = $3
+		WHERE id = $1::uuid AND deleted_at IS NULL
+		RETURNING id::text, suite_no, name, email, phone, role, verified
+	`, userID, name, phone).Scan(
+		&out.ID, &out.SuiteNo, &out.Name, &out.Email, &out.Phone, &out.Role, &out.Verified,
+	)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update profile"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"user": out})
 }
