@@ -55,7 +55,7 @@ func (h *AdminOpsHandler) DashboardMetrics(c *gin.Context) {
 			(SELECT COUNT(*) FROM invoices WHERE type = 'ASSISTED_PURCHASE' AND status = 'PENDING_APPROVAL'),
 			(SELECT COUNT(*) FROM shipments WHERE status = 'READY_TO_SHIP' AND deleted_at IS NULL),
 			(SELECT COUNT(*) FROM shipments WHERE status = 'SHIPPED' AND deleted_at IS NULL),
-			(SELECT COUNT(*) FROM pickup_requests WHERE status IN ('REQUESTED', 'QUOTED')),
+			(SELECT COUNT(*) FROM shopping_pickups WHERE status IN ('SCHEDULED', 'CONFIRMED', 'REQUESTED', 'QUOTED')),
 			(SELECT COUNT(*) FROM shopping_requests WHERE status = 'PENDING_QUOTE' AND deleted_at IS NULL),
 			(SELECT COUNT(*) FROM shopping_requests WHERE status = 'QUOTED' AND deleted_at IS NULL)
 	`).Scan(&customers, &pkgDraft, &pkgAction, &shpReq, &shpPayPending, &freightApproval, &assistApproval, &shpReady, &shpShipped, &pickupReq, &shopReq, &shopQuoted)
