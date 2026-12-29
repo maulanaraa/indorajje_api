@@ -1054,7 +1054,7 @@ func (h *AdminOpsHandler) ListCustomers(c *gin.Context) {
 		       COALESCE(ARRAY(SELECT address_line || ', ' || country FROM customer_addresses WHERE user_id = u.id ORDER BY is_default DESC, created_at DESC), ARRAY[]::text[]) AS addresses,
 		       COALESCE((SELECT COUNT(*) FROM packages WHERE user_id = u.id AND deleted_at IS NULL), 0)::int AS packages_count,
 		       COALESCE((SELECT COUNT(*) FROM shipments WHERE user_id = u.id AND deleted_at IS NULL), 0)::int AS shipments_count,
-		       COALESCE((SELECT SUM(chargeable_weight_kg) FROM packages WHERE user_id = u.id AND deleted_at IS NULL), 0)::float8 AS total_weight_kg
+		       COALESCE((SELECT SUM(GREATEST(actual_weight_kg, vol_weight_kg)) FROM packages WHERE user_id = u.id AND deleted_at IS NULL), 0)::float8 AS total_weight_kg
 		FROM users u
 		WHERE u.role = 'CUSTOMER' AND u.deleted_at IS NULL
 		ORDER BY u.created_at DESC
@@ -2891,7 +2891,7 @@ func (h *AdminOpsHandler) CreateShipment(c *gin.Context) {
 		var sumW float64
 		var cnt int
 		if err := tx.QueryRow(ctx, `
-			SELECT COALESCE(SUM(chargeable_weight_kg), 0)::float8, COUNT(*)::int
+			SELECT COALESCE(SUM(GREATEST(actual_weight_kg, vol_weight_kg)), 0)::float8, COUNT(*)::int
 			FROM packages
 			WHERE id = ANY($1::uuid[]) AND user_id = $2::uuid AND deleted_at IS NULL
 		`, req.PackageIDs, userID).Scan(&sumW, &cnt); err != nil || cnt != len(req.PackageIDs) {
