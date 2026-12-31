@@ -1620,11 +1620,13 @@ func (h *AdminOpsHandler) GetPackageDetail(c *gin.Context) {
 		ID                string  `json:"id"`
 		ShoppingRequestID *string `json:"shoppingRequestId,omitempty"`
 		Name              string  `json:"name"`
+		Brand             string  `json:"brand"`
+		Variation         string  `json:"variation"`
 		Qty               int     `json:"qty"`
 		Amount            float64 `json:"amount"`
 	}
 	rows, err := h.db.Query(ctx, `
-		SELECT id::text, shopping_request_id::text, name, qty, unit_price_usd
+		SELECT id::text, shopping_request_id::text, name, COALESCE(brand, ''), COALESCE(variation, ''), qty, unit_price_usd
 		FROM package_items
 		WHERE package_id = $1::uuid
 		ORDER BY created_at ASC
@@ -1638,7 +1640,7 @@ func (h *AdminOpsHandler) GetPackageDetail(c *gin.Context) {
 	pkgItems := []itemDTO{}
 	for rows.Next() {
 		var it itemDTO
-		if rows.Scan(&it.ID, &it.ShoppingRequestID, &it.Name, &it.Qty, &it.Amount) == nil {
+		if rows.Scan(&it.ID, &it.ShoppingRequestID, &it.Name, &it.Brand, &it.Variation, &it.Qty, &it.Amount) == nil {
 			pkgItems = append(pkgItems, it)
 		}
 	}
@@ -2816,9 +2818,11 @@ func (h *AdminOpsHandler) UpdateAdminSettings(c *gin.Context) {
 func (h *AdminOpsHandler) AddPackageItem(c *gin.Context) {
 	pkgID := c.Param("id")
 	var req struct {
-		Name   string  `json:"name" binding:"required,min=1,max=300"`
-		Qty    int     `json:"qty"`
-		Amount float64 `json:"amount"`
+		Name      string  `json:"name" binding:"required,min=1,max=300"`
+		Brand     string  `json:"brand"`
+		Variation string  `json:"variation"`
+		Qty       int     `json:"qty"`
+		Amount    float64 `json:"amount"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "item name is required"})
@@ -2837,25 +2841,36 @@ func (h *AdminOpsHandler) AddPackageItem(c *gin.Context) {
 	defer cancel()
 
 	var id string
+	brand := strings.TrimSpace(req.Brand)
+	variation := strings.TrimSpace(req.Variation)
 	if err := h.db.QueryRow(ctx, `
-		INSERT INTO package_items (package_id, name, qty, unit_price_usd)
-		VALUES ($1::uuid, $2, $3, $4)
+		INSERT INTO package_items (package_id, name, brand, variation, qty, unit_price_usd)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6)
 		RETURNING id::text
-	`, pkgID, strings.TrimSpace(req.Name), qty, amount).Scan(&id); err != nil {
+	`, pkgID, strings.TrimSpace(req.Name), brand, variation, qty, amount).Scan(&id); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to add package item"})
 		return
 	}
 
-	c.JSON(http.StatusCreated, gin.H{"id": id, "name": strings.TrimSpace(req.Name), "qty": qty, "amount": amount})
+	c.JSON(http.StatusCreated, gin.H{
+		"id":        id,
+		"name":      strings.TrimSpace(req.Name),
+		"brand":     brand,
+		"variation": variation,
+		"qty":       qty,
+		"amount":    amount,
+	})
 }
 
 func (h *AdminOpsHandler) UpdatePackageItem(c *gin.Context) {
 	pkgID := c.Param("id")
 	itemID := c.Param("itemId")
 	var req struct {
-		Name   string  `json:"name" binding:"required,min=1,max=300"`
-		Qty    int     `json:"qty"`
-		Amount float64 `json:"amount"`
+		Name      string  `json:"name" binding:"required,min=1,max=300"`
+		Brand     string  `json:"brand"`
+		Variation string  `json:"variation"`
+		Qty       int     `json:"qty"`
+		Amount    float64 `json:"amount"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "item name is required"})
@@ -2873,11 +2888,13 @@ func (h *AdminOpsHandler) UpdatePackageItem(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
+	brand := strings.TrimSpace(req.Brand)
+	variation := strings.TrimSpace(req.Variation)
 	ct, err := h.db.Exec(ctx, `
 		UPDATE package_items
-		SET name = $3, qty = $4, unit_price_usd = $5
+		SET name = $3, brand = $4, variation = $5, qty = $6, unit_price_usd = $7
 		WHERE id = $1::uuid AND package_id = $2::uuid
-	`, itemID, pkgID, strings.TrimSpace(req.Name), qty, amount)
+	`, itemID, pkgID, strings.TrimSpace(req.Name), brand, variation, qty, amount)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update package item"})
 		return
@@ -2887,7 +2904,15 @@ func (h *AdminOpsHandler) UpdatePackageItem(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"ok": true, "id": itemID, "name": strings.TrimSpace(req.Name), "qty": qty, "amount": amount})
+	c.JSON(http.StatusOK, gin.H{
+		"ok":        true,
+		"id":        itemID,
+		"name":      strings.TrimSpace(req.Name),
+		"brand":     brand,
+		"variation": variation,
+		"qty":       qty,
+		"amount":    amount,
+	})
 }
 
 func (h *AdminOpsHandler) DeletePackageItem(c *gin.Context) {
