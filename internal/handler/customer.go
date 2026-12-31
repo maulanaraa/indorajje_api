@@ -480,6 +480,32 @@ func (h *CustomerHandler) RejectAssistedQuote(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true, "status": "REJECTED"})
 }
 
+func (h *CustomerHandler) DeleteAssistedShopping(c *gin.Context) {
+	userID := c.GetString("userID")
+	reqID := c.Param("id")
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	ct, err := h.db.Exec(ctx, `
+		UPDATE shopping_requests
+		SET deleted_at = NOW()
+		WHERE id = $1::uuid
+		  AND user_id = $2::uuid
+		  AND status IN ('PENDING_QUOTE', 'QUOTED', 'REJECTED')
+		  AND deleted_at IS NULL
+	`, reqID, userID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete shopping request"})
+		return
+	}
+	if ct.RowsAffected() == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "shopping request not found or cannot be deleted after approval/payment"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
 // ==================== SELF SHOPPING & PACKAGES ====================
 
 func (h *CustomerHandler) ListSelfShopping(c *gin.Context) {
