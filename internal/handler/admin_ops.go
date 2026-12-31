@@ -2034,6 +2034,7 @@ func (h *AdminOpsHandler) UpdateShoppingItem(c *gin.Context) {
 		ItemID       string   `json:"itemId"`
 		ProductName  string   `json:"productName"`
 		Brand        string   `json:"brand"`
+		Notes        string   `json:"notes"`
 		Color        string   `json:"color"`
 		Size         string   `json:"size"`
 		UnitPriceUsd *float64 `json:"unitPriceUsd"`
@@ -2083,13 +2084,15 @@ func (h *AdminOpsHandler) UpdateShoppingItem(c *gin.Context) {
 			UPDATE shopping_request_items
 			SET product_name = COALESCE(NULLIF($2, ''), product_name),
 			    brand = $3,
-			    color = $4,
-			    size = $5,
-			    unit_price_usd = $6,
-			    available = $7
-			WHERE id = $1::uuid AND request_id = $8::uuid
+			    notes = $4,
+			    color = $5,
+			    size = $6,
+			    unit_price_usd = $7,
+			    available = $8
+			WHERE id = $1::uuid AND request_id = $9::uuid
 		`, req.ItemID, strings.TrimSpace(req.ProductName), strings.TrimSpace(req.Brand),
-			strings.TrimSpace(req.Color), strings.TrimSpace(req.Size), unitP, avail, reqID)
+			strings.TrimSpace(req.Notes), strings.TrimSpace(req.Color), strings.TrimSpace(req.Size),
+			unitP, avail, reqID)
 	}
 
 	if req.ItemPriceUsd != nil && *req.ItemPriceUsd >= 0 {
@@ -2105,15 +2108,16 @@ func (h *AdminOpsHandler) UpdateShoppingItem(c *gin.Context) {
 		UPDATE shopping_requests
 		SET product_name = COALESCE(NULLIF($2, ''), product_name),
 		    brand = $3,
-		    color = $4,
-		    size = $5,
-		    item_price_usd = NULLIF($6::numeric, 0),
-		    margin_usd = NULLIF($7::numeric, 0),
-		    total_quote_usd = NULLIF($8::numeric, 0)
+		    notes = $4,
+		    color = $5,
+		    size = $6,
+		    item_price_usd = NULLIF($7::numeric, 0),
+		    margin_usd = NULLIF($8::numeric, 0),
+		    total_quote_usd = NULLIF($9::numeric, 0)
 		WHERE id = $1::uuid AND deleted_at IS NULL
 		RETURNING order_no
 	`, reqID, strings.TrimSpace(req.ProductName), strings.TrimSpace(req.Brand),
-		strings.TrimSpace(req.Color), strings.TrimSpace(req.Size),
+		strings.TrimSpace(req.Notes), strings.TrimSpace(req.Color), strings.TrimSpace(req.Size),
 		curPrice, curMargin, total).Scan(&orderNo)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
