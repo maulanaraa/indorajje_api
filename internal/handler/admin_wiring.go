@@ -464,6 +464,78 @@ func (h *AdminWiringHandler) CreateVendor(c *gin.Context) {
 	c.JSON(http.StatusCreated, gin.H{"name": name})
 }
 
+// ==================== PACKAGE CATEGORIES ====================
+
+type PackageCategoryRow struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+func (h *AdminWiringHandler) ListCategories(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	rows, err := h.db.Query(ctx, `SELECT id::text, name FROM package_categories ORDER BY name ASC`)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	defer rows.Close()
+
+	categories := []PackageCategoryRow{}
+	for rows.Next() {
+		var row PackageCategoryRow
+		if rows.Scan(&row.ID, &row.Name) == nil {
+			categories = append(categories, row)
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{"categories": categories})
+}
+
+func (h *AdminWiringHandler) CreateCategory(c *gin.Context) {
+	var req struct {
+		Name string `json:"name" binding:"required,min=2,max=80"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "category name is required"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	name := strings.ToUpper(strings.TrimSpace(req.Name))
+	var id string
+	err := h.db.QueryRow(ctx, `
+		INSERT INTO package_categories (name)
+		VALUES ($1)
+		ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+		RETURNING id::text
+	`, name).Scan(&id)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed creating category"})
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"id": id, "name": name})
+}
+
+func (h *AdminWiringHandler) DeleteCategory(c *gin.Context) {
+	catID := c.Param("id")
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	tag, err := h.db.Exec(ctx, `DELETE FROM package_categories WHERE id = $1::uuid`, catID)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid category id"})
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "category not found"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
 // ==================== SHIPMENT EXPORTS (BATCH MAWB) ====================
 
 func (h *AdminWiringHandler) ListExports(c *gin.Context) {
