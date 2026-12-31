@@ -35,11 +35,13 @@ func NewPostgresPool(ctx context.Context, databaseURL string, maxConns int32) (*
 		return nil, err
 	}
 
-	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := pool.Ping(pingCtx); err != nil {
-		pool.Close()
-		return nil, err
+	if os.Getenv("VERCEL") == "" {
+		pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := pool.Ping(pingCtx); err != nil {
+			pool.Close()
+			return nil, err
+		}
 	}
 
 	return pool, nil

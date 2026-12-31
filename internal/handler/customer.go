@@ -151,6 +151,19 @@ func (h *CustomerHandler) DeleteAddress(c *gin.Context) {
 
 // ==================== ASSISTED SHOPPING ====================
 
+type assistedItemDTO struct {
+	ID           string  `json:"id"`
+	ProductName  string  `json:"productName"`
+	ProductURL   string  `json:"productUrl"`
+	Qty          int     `json:"qty"`
+	Notes        string  `json:"notes"`
+	Brand        string  `json:"brand,omitempty"`
+	Color        string  `json:"color,omitempty"`
+	Size         string  `json:"size,omitempty"`
+	UnitPriceUsd float64 `json:"unitPriceUsd,omitempty"`
+	Available    bool    `json:"available"`
+}
+
 func (h *CustomerHandler) ListAssistedShopping(c *gin.Context) {
 	userID := c.GetString("userID")
 	limit, offset := parsePagination(c, 20, 100)
@@ -173,19 +186,21 @@ func (h *CustomerHandler) ListAssistedShopping(c *gin.Context) {
 	defer rows.Close()
 
 	type rowDTO struct {
-		ID            string    `json:"id"`
-		OrderNo       string    `json:"orderNo"`
-		ProductName   string    `json:"productName"`
-		ProductURL    string    `json:"productUrl"`
-		Qty           int       `json:"qty"`
-		Notes         string    `json:"notes"`
-		ItemPriceUsd  *float64  `json:"itemPriceUsd,omitempty"`
-		MarginUsd     *float64  `json:"marginUsd,omitempty"`
-		TotalQuoteUsd *float64  `json:"totalQuoteUsd,omitempty"`
-		Status        string    `json:"status"`
-		CreatedAt     time.Time `json:"createdAt"`
+		ID            string            `json:"id"`
+		OrderNo       string            `json:"orderNo"`
+		ProductName   string            `json:"productName"`
+		ProductURL    string            `json:"productUrl"`
+		Qty           int               `json:"qty"`
+		Notes         string            `json:"notes"`
+		ItemPriceUsd  *float64          `json:"itemPriceUsd,omitempty"`
+		MarginUsd     *float64          `json:"marginUsd,omitempty"`
+		TotalQuoteUsd *float64          `json:"totalQuoteUsd,omitempty"`
+		Status        string            `json:"status"`
+		CreatedAt     time.Time         `json:"createdAt"`
+		Items         []assistedItemDTO `json:"items"`
 	}
 	items := []rowDTO{}
+	reqIDs := []string{}
 	for rows.Next() {
 		var r rowDTO
 		if err := rows.Scan(&r.ID, &r.OrderNo, &r.ProductName, &r.ProductURL, &r.Qty, &r.Notes,
@@ -194,6 +209,44 @@ func (h *CustomerHandler) ListAssistedShopping(c *gin.Context) {
 			return
 		}
 		items = append(items, r)
+		reqIDs = append(reqIDs, r.ID)
+	}
+
+	itemsByReq := map[string][]assistedItemDTO{}
+	if len(reqIDs) > 0 {
+		itemRows, qErr := h.db.Query(ctx, `
+			SELECT request_id::text, id::text, product_name, product_url, qty, notes,
+			       brand, color, size, unit_price_usd::float8, available
+			FROM shopping_request_items
+			WHERE request_id = ANY($1::uuid[])
+			ORDER BY created_at ASC
+		`, reqIDs)
+		if qErr == nil {
+			for itemRows.Next() {
+				var reqID string
+				var it assistedItemDTO
+				if itemRows.Scan(&reqID, &it.ID, &it.ProductName, &it.ProductURL, &it.Qty, &it.Notes,
+					&it.Brand, &it.Color, &it.Size, &it.UnitPriceUsd, &it.Available) == nil {
+					itemsByReq[reqID] = append(itemsByReq[reqID], it)
+				}
+			}
+			itemRows.Close()
+		}
+	}
+
+	for i := range items {
+		if sub, ok := itemsByReq[items[i].ID]; ok && len(sub) > 0 {
+			items[i].Items = sub
+		} else {
+			items[i].Items = []assistedItemDTO{{
+				ID:          items[i].ID,
+				ProductName: items[i].ProductName,
+				ProductURL:  items[i].ProductURL,
+				Qty:         items[i].Qty,
+				Notes:       items[i].Notes,
+				Available:   true,
+			}}
+		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{"requests": items})
@@ -201,39 +254,111 @@ func (h *CustomerHandler) ListAssistedShopping(c *gin.Context) {
 
 func (h *CustomerHandler) CreateAssistedShopping(c *gin.Context) {
 	userID := c.GetString("userID")
-	var req struct {
+	type itemInput struct {
 		ProductName string `json:"productName" binding:"required,min=2,max=200"`
 		ProductURL  string `json:"productUrl" binding:"required,url"`
 		Qty         int    `json:"qty" binding:"required,min=1,max=500"`
 		Notes       string `json:"notes" binding:"max=1000"`
+	}
+	var req struct {
+		ProductName string      `json:"productName"`
+		ProductURL  string      `json:"productUrl"`
+		Qty         int         `json:"qty"`
+		Notes       string      `json:"notes"`
+		Items       []itemInput `json:"items"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid shopping request payload"})
 		return
 	}
 
+	inItems := req.Items
+	if len(inItems) == 0 {
+		if len(strings.TrimSpace(req.ProductName)) < 2 || strings.TrimSpace(req.ProductURL) == "" || req.Qty < 1 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid shopping request payload"})
+			return
+		}
+		inItems = []itemInput{{
+			ProductName: req.ProductName,
+			ProductURL:  req.ProductURL,
+			Qty:         req.Qty,
+			Notes:       req.Notes,
+		}}
+	}
+
+	totalQty := 0
+	for _, it := range inItems {
+		totalQty += it.Qty
+	}
+	summaryName := strings.TrimSpace(inItems[0].ProductName)
+	if len(inItems) > 1 {
+		summaryName = fmt.Sprintf("%s (+%d more items)", summaryName, len(inItems)-1)
+	}
+	firstURL := strings.TrimSpace(inItems[0].ProductURL)
+	firstNotes := strings.TrimSpace(inItems[0].Notes)
+
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
+	tx, err := h.db.Begin(ctx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	defer tx.Rollback(ctx)
+
 	var seq int64
-	if err := h.db.QueryRow(ctx, `SELECT nextval('shopping_no_seq')`).Scan(&seq); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT nextval('shopping_no_seq')`).Scan(&seq); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate order number"})
 		return
 	}
 	orderNo := fmt.Sprintf("AS-%d-%03d", time.Now().UTC().Year(), seq)
 
 	var id string
-	err := h.db.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		INSERT INTO shopping_requests (order_no, user_id, product_name, product_url, qty, notes, status)
 		VALUES ($1, $2, $3, $4, $5, $6, 'PENDING_QUOTE')
 		RETURNING id::text
-	`, orderNo, userID, strings.TrimSpace(req.ProductName), strings.TrimSpace(req.ProductURL), req.Qty, strings.TrimSpace(req.Notes)).Scan(&id)
+	`, orderNo, userID, summaryName, firstURL, totalQty, firstNotes).Scan(&id)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create shopping request"})
 		return
 	}
 
-	c.JSON(http.StatusCreated, gin.H{"id": id, "orderNo": orderNo, "status": "PENDING_QUOTE"})
+	createdItems := make([]assistedItemDTO, 0, len(inItems))
+	for _, it := range inItems {
+		var itemID string
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO shopping_request_items (request_id, product_name, product_url, qty, notes)
+			VALUES ($1::uuid, $2, $3, $4, $5)
+			RETURNING id::text
+		`, id, strings.TrimSpace(it.ProductName), strings.TrimSpace(it.ProductURL), it.Qty, strings.TrimSpace(it.Notes)).Scan(&itemID); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save shopping request items"})
+			return
+		}
+		createdItems = append(createdItems, assistedItemDTO{
+			ID:          itemID,
+			ProductName: strings.TrimSpace(it.ProductName),
+			ProductURL:  strings.TrimSpace(it.ProductURL),
+			Qty:         it.Qty,
+			Notes:       strings.TrimSpace(it.Notes),
+			Available:   true,
+		})
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+
+	c.JSON(http.StatusCreated, gin.H{
+		"id":          id,
+		"orderNo":     orderNo,
+		"productName": summaryName,
+		"qty":         totalQty,
+		"status":      "PENDING_QUOTE",
+		"items":       createdItems,
+	})
 }
 
 // ApproveAssistedQuote locks IDR, USD, and MVR on an ASSISTED_PURCHASE invoice.

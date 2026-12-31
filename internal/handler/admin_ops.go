@@ -397,10 +397,12 @@ func (h *AdminOpsHandler) ListShopping(c *gin.Context) {
 		TotalQuoteUsd   *float64   `json:"totalQuoteUsd,omitempty"`
 		MappedPackageId *string    `json:"mappedPackageId,omitempty"`
 		MappedPackageNo *string    `json:"mappedPackageNo,omitempty"`
-		ItemStatus      string     `json:"itemStatus"`
-		OrderStatus     string     `json:"orderStatus"`
+		ItemStatus      string            `json:"itemStatus"`
+		OrderStatus     string            `json:"orderStatus"`
+		Items           []assistedItemDTO `json:"items"`
 	}
 	items := []rowDTO{}
+	reqIDs := []string{}
 	for rows.Next() {
 		var r rowDTO
 		if err := rows.Scan(&r.ID, &r.OrderNo, &r.RequestedAt, &r.CustomerName, &r.SuiteNo,
@@ -412,6 +414,46 @@ func (h *AdminOpsHandler) ListShopping(c *gin.Context) {
 			return
 		}
 		items = append(items, r)
+		reqIDs = append(reqIDs, r.ID)
+	}
+
+	itemsByReq := map[string][]assistedItemDTO{}
+	if len(reqIDs) > 0 {
+		itemRows, qErr := h.db.Query(ctx, `
+			SELECT request_id::text, id::text, product_name, product_url, qty, notes,
+			       brand, color, size, unit_price_usd::float8, available
+			FROM shopping_request_items
+			WHERE request_id = ANY($1::uuid[])
+			ORDER BY created_at ASC
+		`, reqIDs)
+		if qErr == nil {
+			for itemRows.Next() {
+				var reqID string
+				var it assistedItemDTO
+				if itemRows.Scan(&reqID, &it.ID, &it.ProductName, &it.ProductURL, &it.Qty, &it.Notes,
+					&it.Brand, &it.Color, &it.Size, &it.UnitPriceUsd, &it.Available) == nil {
+					itemsByReq[reqID] = append(itemsByReq[reqID], it)
+				}
+			}
+			itemRows.Close()
+		}
+	}
+	for i := range items {
+		if sub, ok := itemsByReq[items[i].ID]; ok && len(sub) > 0 {
+			items[i].Items = sub
+		} else {
+			items[i].Items = []assistedItemDTO{{
+				ID:          items[i].ID,
+				ProductName: items[i].ProductName,
+				ProductURL:  items[i].ProductUrl,
+				Qty:         items[i].Qty,
+				Notes:       items[i].Notes,
+				Brand:       items[i].Brand,
+				Color:       items[i].Color,
+				Size:        items[i].Size,
+				Available:   true,
+			}}
+		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{"requests": items, "items": items})
@@ -499,8 +541,9 @@ func (h *AdminOpsHandler) GetShoppingDetail(c *gin.Context) {
 		TotalQuoteUsd   *float64   `json:"totalQuoteUsd,omitempty"`
 		MappedPackageId *string    `json:"mappedPackageId,omitempty"`
 		MappedPackageNo *string    `json:"mappedPackageNo,omitempty"`
-		ItemStatus      string     `json:"itemStatus"`
-		OrderStatus     string     `json:"orderStatus"`
+		ItemStatus      string            `json:"itemStatus"`
+		OrderStatus     string            `json:"orderStatus"`
+		Items           []assistedItemDTO `json:"items"`
 	}
 
 	_, _ = h.db.Exec(ctx, `
@@ -536,6 +579,41 @@ func (h *AdminOpsHandler) GetShoppingDetail(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
 		return
+	}
+
+	if itemRows, qErr := h.db.Query(ctx, `
+		SELECT id::text, product_name, product_url, qty, notes,
+		       brand, color, size, unit_price_usd::float8, available
+		FROM shopping_request_items
+		WHERE request_id = $1::uuid
+		ORDER BY created_at ASC
+	`, reqID); qErr == nil {
+		for itemRows.Next() {
+			var it assistedItemDTO
+			if itemRows.Scan(&it.ID, &it.ProductName, &it.ProductURL, &it.Qty, &it.Notes,
+				&it.Brand, &it.Color, &it.Size, &it.UnitPriceUsd, &it.Available) == nil {
+				r.Items = append(r.Items, it)
+			}
+		}
+		itemRows.Close()
+	}
+	if len(r.Items) == 0 {
+		unitP := 0.0
+		if r.ItemPriceUsd != nil && r.Qty > 0 {
+			unitP = math.Round((*r.ItemPriceUsd/float64(r.Qty))*100) / 100
+		}
+		r.Items = []assistedItemDTO{{
+			ID:           r.ID,
+			ProductName:  r.ProductName,
+			ProductURL:   r.ProductUrl,
+			Qty:          r.Qty,
+			Notes:        r.Notes,
+			Brand:        r.Brand,
+			Color:        r.Color,
+			Size:         r.Size,
+			UnitPriceUsd: unitP,
+			Available:    true,
+		}}
 	}
 
 	type invDTO struct {
