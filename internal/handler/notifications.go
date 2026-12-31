@@ -2,9 +2,15 @@ package handler
 
 import (
 	"context"
+	"fmt"
+	"html"
 	"net/http"
+	"os"
 	"strconv"
+	"strings"
 	"time"
+
+	"indoraajje-api/internal/service"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -122,4 +128,51 @@ func parsePagination(c *gin.Context, defaultLimit, maxLimit int) (int, int) {
 		}
 	}
 	return limit, (page - 1) * limit
+}
+
+// notifyAdmins creates an in-app notification for all active ADMIN and SUPER_ADMIN users.
+func notifyAdmins(ctx context.Context, db *pgxpool.Pool, title, body, href string) {
+	if db == nil {
+		return
+	}
+	_, _ = db.Exec(ctx, `
+		INSERT INTO notifications (user_id, title, body, href)
+		SELECT id, $1, $2, $3
+		FROM users
+		WHERE role IN ('ADMIN', 'SUPER_ADMIN') AND active = TRUE AND deleted_at IS NULL
+	`, title, body, href)
+}
+
+// notifyCustomer creates an in-app notification and sends a transactional email to the customer.
+func notifyCustomer(ctx context.Context, db *pgxpool.Pool, emailSvc *service.EmailService, userID, title, body, href string) {
+	if db == nil || strings.TrimSpace(userID) == "" {
+		return
+	}
+	_, _ = db.Exec(ctx, `
+		INSERT INTO notifications (user_id, title, body, href)
+		VALUES ($1::uuid, $2, $3, $4)
+	`, userID, title, body, href)
+
+	if emailSvc == nil {
+		return
+	}
+	var email, name string
+	if err := db.QueryRow(ctx, `
+		SELECT email, name FROM users WHERE id = $1::uuid AND deleted_at IS NULL
+	`, userID).Scan(&email, &name); err != nil || strings.TrimSpace(email) == "" {
+		return
+	}
+	baseURL := strings.TrimRight(os.Getenv("APP_BASE_URL"), "/")
+	if baseURL == "" {
+		baseURL = "http://localhost:3000"
+	}
+	targetURL := baseURL + href
+	htmlBody := fmt.Sprintf(
+		"<p>Hi %s,</p><p><strong>%s</strong></p><p>%s</p><p><a href=\"%s\" style=\"display:inline-block;padding:10px 18px;background:#0068A8;color:#ffffff;text-decoration:none;border-radius:999px;font-weight:600;\">Open Customer Portal</a></p>",
+		html.EscapeString(name),
+		html.EscapeString(title),
+		html.EscapeString(body),
+		html.EscapeString(targetURL),
+	)
+	_ = emailSvc.SendTransactional(ctx, email, name, title, htmlBody)
 }

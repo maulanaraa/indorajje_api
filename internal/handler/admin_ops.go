@@ -266,18 +266,7 @@ func (h *AdminOpsHandler) CreatePackage(c *gin.Context) {
 		return
 	}
 
-	_, _ = h.db.Exec(ctx, `
-		INSERT INTO notifications (user_id, title, body, href)
-		VALUES ($1, $2, $3, '/dashboard/warehouse')
-	`, userID, "Package Arrived at Warehouse", fmt.Sprintf("Package %s (%s) arrived at Tangerang Hub.", pkgNo, req.Description))
-
-	_ = h.email.SendTransactional(
-		ctx,
-		userEmail,
-		userName,
-		"Package Arrived — "+pkgNo,
-		fmt.Sprintf("<p>Hi %s,</p><p>Your package <strong>%s</strong> (%s) has arrived at our Tangerang warehouse.</p>", html.EscapeString(userName), pkgNo, html.EscapeString(req.Description)),
-	)
+	notifyCustomer(ctx, h.db, h.email, userID, "Package Arrived at Warehouse", fmt.Sprintf("Package %s (%s) arrived at Tangerang Hub.", pkgNo, req.Description), "/dashboard/warehouse")
 
 	c.JSON(http.StatusCreated, gin.H{"id": id, "packageNo": pkgNo, "status": "ACTION_REQUIRED"})
 }
@@ -325,10 +314,13 @@ func (h *AdminOpsHandler) VerifyPackageInvoice(c *gin.Context) {
 		VALUES ($1, $2, 'package', $3)
 	`, actorID, "VERIFY_INVOICE_"+req.Action, pkgID)
 
-	_, _ = h.db.Exec(ctx, `
-		INSERT INTO notifications (user_id, title, body, href)
-		VALUES ($1, $2, $3, '/dashboard/self-shopping')
-	`, userID, fmt.Sprintf("Invoice %s for %s", newInvStatus, pkgNo), req.RejectReason)
+	notifBody := strings.TrimSpace(req.RejectReason)
+	if notifBody == "" {
+		notifBody = fmt.Sprintf("Your package %s invoice has been %s by admin.", pkgNo, strings.ToLower(newInvStatus))
+	} else {
+		notifBody = "Reason: " + notifBody
+	}
+	notifyCustomer(ctx, h.db, h.email, userID, fmt.Sprintf("Invoice %s for %s", newInvStatus, pkgNo), notifBody, "/dashboard/warehouse")
 
 	c.JSON(http.StatusOK, gin.H{"packageNo": pkgNo, "invoiceVerifyStatus": newInvStatus, "status": newPkgStatus})
 }
@@ -505,10 +497,7 @@ func (h *AdminOpsHandler) SendQuotation(c *gin.Context) {
 		return
 	}
 
-	_, _ = h.db.Exec(ctx, `
-		INSERT INTO notifications (user_id, title, body, href)
-		VALUES ($1, $2, $3, '/dashboard/assisted-shopping')
-	`, userID, "Quotation Ready — "+orderNo, fmt.Sprintf("Total quote is $%.2f USD. Please review and approve.", total))
+	notifyCustomer(ctx, h.db, h.email, userID, "Quotation Ready — "+orderNo, fmt.Sprintf("Total quote is $%.2f USD. Please review and approve.", total), "/dashboard/assisted-shopping")
 
 	c.JSON(http.StatusOK, gin.H{"orderNo": orderNo, "totalQuoteUsd": total, "status": "QUOTED"})
 }
@@ -704,10 +693,7 @@ func (h *AdminOpsHandler) RejectShopping(c *gin.Context) {
 		return
 	}
 
-	_, _ = h.db.Exec(ctx, `
-		INSERT INTO notifications (user_id, title, body, href)
-		VALUES ($1, $2, $3, '/dashboard/assisted-shopping')
-	`, userID, "Request Rejected — "+orderNo, "Reason: "+reason)
+	notifyCustomer(ctx, h.db, h.email, userID, "Request Rejected — "+orderNo, "Reason: "+reason, "/dashboard/assisted-shopping")
 
 	c.JSON(http.StatusOK, gin.H{"orderNo": orderNo, "status": "REJECTED", "rejectReason": reason})
 }
@@ -717,13 +703,13 @@ func (h *AdminOpsHandler) CompleteShopping(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
-	var orderNo string
+	var userID, orderNo string
 	err := h.db.QueryRow(ctx, `
 		UPDATE shopping_requests
 		SET status = 'IN_WAREHOUSE'
 		WHERE id = $1::uuid AND deleted_at IS NULL
-		RETURNING order_no
-	`, reqID).Scan(&orderNo)
+		RETURNING user_id::text, order_no
+	`, reqID).Scan(&userID, &orderNo)
 	if errors.Is(err, pgx.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "shopping request not found"})
 		return
@@ -732,6 +718,7 @@ func (h *AdminOpsHandler) CompleteShopping(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
 		return
 	}
+	notifyCustomer(ctx, h.db, h.email, userID, "Shopping Completed — "+orderNo, "Your assisted shopping items have been purchased and are on the way to our warehouse.", "/dashboard/assisted-shopping")
 	c.JSON(http.StatusOK, gin.H{"orderNo": orderNo, "status": "IN_WAREHOUSE"})
 }
 
@@ -793,15 +780,11 @@ func (h *AdminOpsHandler) ApproveInvoicePayment(c *gin.Context) {
 		VALUES ($1, $2, 'invoice', $3)
 	`, actorID, "PAYMENT_"+req.Action, invID)
 
-	_, _ = tx.Exec(ctx, `
-		INSERT INTO notifications (user_id, title, body, href)
-		VALUES ($1, $2, $3, '/dashboard/invoices')
-	`, userID, fmt.Sprintf("Invoice %s — %s", invNo, newStatus), "Payment review completed by admin.")
-
 	if err := tx.Commit(ctx); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
 		return
 	}
+	notifyCustomer(ctx, h.db, h.email, userID, fmt.Sprintf("Invoice %s — %s", invNo, newStatus), "Payment review completed by admin.", "/dashboard/invoices")
 
 	c.JSON(http.StatusOK, gin.H{"invoiceNo": invNo, "status": newStatus})
 }
@@ -884,10 +867,10 @@ func (h *AdminOpsHandler) AddTrackingEvent(c *gin.Context) {
 	}
 	defer tx.Rollback(ctx)
 
-	var currentStatus, paymentStatus string
+	var userID, shipmentNo, currentStatus, paymentStatus string
 	err = tx.QueryRow(ctx, `
-		SELECT status, payment_status FROM shipments WHERE id = $1::uuid AND deleted_at IS NULL FOR UPDATE
-	`, shipmentID).Scan(&currentStatus, &paymentStatus)
+		SELECT user_id::text, shipment_no, status, payment_status FROM shipments WHERE id = $1::uuid AND deleted_at IS NULL FOR UPDATE
+	`, shipmentID).Scan(&userID, &shipmentNo, &currentStatus, &paymentStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "shipment not found"})
 		return
@@ -956,6 +939,7 @@ func (h *AdminOpsHandler) AddTrackingEvent(c *gin.Context) {
 		return
 	}
 
+	notifyCustomer(ctx, h.db, h.email, userID, fmt.Sprintf("Shipment Update — %s", shipmentNo), fmt.Sprintf("[%s] %s — %s", req.Status, strings.TrimSpace(req.Location), strings.TrimSpace(req.Description)), "/dashboard/shipments")
 	c.JSON(http.StatusCreated, gin.H{"id": id, "status": req.Status})
 }
 
@@ -1002,10 +986,10 @@ func (h *AdminOpsHandler) DepartShipment(c *gin.Context) {
 	}
 	defer tx.Rollback(ctx)
 
-	var status, paymentStatus string
+	var userID, shipmentNo, status, paymentStatus string
 	err = tx.QueryRow(ctx, `
-		SELECT status, payment_status FROM shipments WHERE id = $1::uuid AND deleted_at IS NULL FOR UPDATE
-	`, shipmentID).Scan(&status, &paymentStatus)
+		SELECT user_id::text, shipment_no, status, payment_status FROM shipments WHERE id = $1::uuid AND deleted_at IS NULL FOR UPDATE
+	`, shipmentID).Scan(&userID, &shipmentNo, &status, &paymentStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "shipment not found"})
 		return
@@ -1049,6 +1033,7 @@ func (h *AdminOpsHandler) DepartShipment(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
 		return
 	}
+	notifyCustomer(ctx, h.db, h.email, userID, "Shipment Departed — "+shipmentNo, "Your shipment has departed from Tangerang Warehouse.", "/dashboard/shipments")
 	c.JSON(http.StatusOK, gin.H{"ok": true, "status": "SHIPPED"})
 }
 
@@ -1064,10 +1049,10 @@ func (h *AdminOpsHandler) DiscardShipment(c *gin.Context) {
 	}
 	defer tx.Rollback(ctx)
 
-	var status, paymentStatus string
+	var userID, shipmentNo, status, paymentStatus string
 	err = tx.QueryRow(ctx, `
-		SELECT status, payment_status FROM shipments WHERE id = $1::uuid AND deleted_at IS NULL FOR UPDATE
-	`, shipmentID).Scan(&status, &paymentStatus)
+		SELECT user_id::text, shipment_no, status, payment_status FROM shipments WHERE id = $1::uuid AND deleted_at IS NULL FOR UPDATE
+	`, shipmentID).Scan(&userID, &shipmentNo, &status, &paymentStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "shipment not found"})
 		return
@@ -1713,21 +1698,7 @@ func (h *AdminOpsHandler) MapShoppingItems(c *gin.Context) {
 		return
 	}
 
-	var userEmail, userName string
-	if err := h.db.QueryRow(ctx, `
-		SELECT email, name FROM users WHERE id = $1::uuid AND deleted_at IS NULL
-	`, pkgUserID).Scan(&userEmail, &userName); err == nil && userEmail != "" {
-		notifTitle := "Item Arrived at Warehouse — " + orderNo
-		notifMsg := fmt.Sprintf("Your item %q has arrived at our Jakarta warehouse and was mapped to package %s.", productName, pkgNo)
-		_, _ = h.db.Exec(ctx, `
-			INSERT INTO notifications (user_id, title, message, link_href)
-			VALUES ($1::uuid, $2, $3, '/dashboard/warehouse')
-		`, pkgUserID, notifTitle, notifMsg)
-		_ = h.email.SendTransactional(ctx, userEmail, userName, notifTitle, fmt.Sprintf(
-			"<p>Hi %s,</p><p>%s</p><p>You can review your package in your <a href=\"/dashboard/warehouse\">Warehouse</a> dashboard.</p>",
-			html.EscapeString(userName), html.EscapeString(notifMsg),
-		))
-	}
+	notifyCustomer(ctx, h.db, h.email, pkgUserID, "Item Arrived at Warehouse — "+orderNo, fmt.Sprintf("Your item %q has arrived at our Tangerang warehouse and was mapped to package %s.", productName, pkgNo), "/dashboard/warehouse")
 
 	c.JSON(http.StatusOK, gin.H{
 		"ok":              true,
@@ -2293,28 +2264,37 @@ func (h *AdminOpsHandler) ToggleMissingDocs(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Package items must be filled before resolving Missing Documents"})
 			return
 		}
-		_, err := h.db.Exec(ctx, `
-			UPDATE packages SET missing_docs_resolved = TRUE, status = 'READY_TO_SEND', invoice_verify_status = 'APPROVED' WHERE id = $1::uuid AND deleted_at IS NULL
-		`, pkgID)
+		var userID, pkgNo string
+		err := h.db.QueryRow(ctx, `
+			UPDATE packages SET missing_docs_resolved = TRUE, status = 'READY_TO_SEND', invoice_verify_status = 'APPROVED' WHERE id = $1::uuid AND deleted_at IS NULL RETURNING user_id::text, package_no
+		`, pkgID).Scan(&userID, &pkgNo)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed updating missing documents"})
 			return
 		}
+		notifyCustomer(ctx, h.db, h.email, userID, "Package Ready to Send — "+pkgNo, "Missing documents have been resolved and your package is ready to ship.", "/dashboard/warehouse")
 		c.JSON(http.StatusOK, gin.H{"missingDocsResolved": true, "status": "READY_TO_SEND"})
 		return
 	}
 
-	_, err := h.db.Exec(ctx, `
+	var userID, pkgNo string
+	err := h.db.QueryRow(ctx, `
 		UPDATE packages
 		SET missing_docs_resolved = FALSE,
 		    status = 'ACTION_REQUIRED',
 		    missing_docs_remarks = CASE WHEN $2 <> '' THEN $2 ELSE missing_docs_remarks END
 		WHERE id = $1::uuid AND deleted_at IS NULL
-	`, pkgID, strings.TrimSpace(req.Remarks))
+		RETURNING user_id::text, package_no
+	`, pkgID, strings.TrimSpace(req.Remarks)).Scan(&userID, &pkgNo)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed reverting missing documents"})
 		return
 	}
+	remarksText := strings.TrimSpace(req.Remarks)
+	if remarksText == "" {
+		remarksText = "Please upload the required invoice or complete item details for your package."
+	}
+	notifyCustomer(ctx, h.db, h.email, userID, "Action Required — "+pkgNo, remarksText, "/dashboard/warehouse")
 	c.JSON(http.StatusOK, gin.H{"missingDocsResolved": false, "status": "ACTION_REQUIRED"})
 }
 
@@ -2395,6 +2375,8 @@ func (h *AdminOpsHandler) RaiseShipmentInvoice(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
 		return
 	}
+
+	notifyCustomer(ctx, h.db, h.email, userID, "Shipping Invoice Ready — "+invoiceNo, fmt.Sprintf("Freight invoice %s ($%.2f USD) for shipment %s is ready for payment.", invoiceNo, amountUsd, shipmentNo), "/dashboard/invoices")
 
 	c.JSON(http.StatusCreated, gin.H{
 		"invoiceId": invID,

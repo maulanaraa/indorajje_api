@@ -351,6 +351,12 @@ func (h *CustomerHandler) CreateAssistedShopping(c *gin.Context) {
 		return
 	}
 
+	notifyAdmins(ctx, h.db,
+		"New Assisted Shopping — "+orderNo,
+		fmt.Sprintf("%s (%d item(s)) awaiting quotation.", summaryName, totalQty),
+		fmt.Sprintf("/admin/shopping/%s", id),
+	)
+
 	c.JSON(http.StatusCreated, gin.H{
 		"id":          id,
 		"orderNo":     orderNo,
@@ -447,6 +453,12 @@ func (h *CustomerHandler) ApproveAssistedQuote(c *gin.Context) {
 		return
 	}
 
+	notifyAdmins(ctx, h.db,
+		"Quotation Approved — "+invoiceNo,
+		fmt.Sprintf("Customer approved quotation ($%.2f USD). Awaiting payment.", amountUsd),
+		fmt.Sprintf("/admin/shopping/%s", reqID),
+	)
+
 	c.JSON(http.StatusCreated, gin.H{
 		"invoiceId": invID,
 		"invoiceNo": invoiceNo,
@@ -477,6 +489,11 @@ func (h *CustomerHandler) RejectAssistedQuote(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "shopping request not found or cannot be rejected after approval/payment"})
 		return
 	}
+	notifyAdmins(ctx, h.db,
+		"Quotation Rejected by Customer",
+		"A customer rejected an assisted shopping quotation.",
+		fmt.Sprintf("/admin/shopping/%s", reqID),
+	)
 	c.JSON(http.StatusOK, gin.H{"ok": true, "status": "REJECTED"})
 }
 
@@ -755,6 +772,11 @@ func (h *CustomerHandler) UploadPackageInvoice(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "package not found or invoice upload is not allowed in current status"})
 		return
 	}
+	notifyAdmins(ctx, h.db,
+		"Invoice PDF Uploaded",
+		"Customer uploaded an invoice document for warehouse review.",
+		fmt.Sprintf("/admin/packages/%s", pkgID),
+	)
 	c.JSON(http.StatusOK, gin.H{"ok": true, "status": "IN_REVIEW", "fileKey": key})
 }
 
@@ -942,6 +964,12 @@ func (h *CustomerHandler) CheckoutShipment(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
 		return
 	}
+
+	notifyAdmins(ctx, h.db,
+		"New Shipment Request — "+shipmentNo,
+		fmt.Sprintf("Customer requested shipment (%s, invoice %s).", shipmentNo, invoiceNo),
+		fmt.Sprintf("/admin/shipments/%s", shipmentID),
+	)
 
 	c.JSON(http.StatusCreated, gin.H{
 		"shipmentId":   shipmentID,
@@ -1188,6 +1216,19 @@ func (h *CustomerHandler) SubmitPaymentProof(c *gin.Context) {
 	if tag.RowsAffected() == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invoice not found or already paid/pending"})
 		return
+	}
+
+	var invNo, invType, refID string
+	if h.db.QueryRow(ctx, `SELECT invoice_no, type, reference_id::text FROM invoices WHERE id = $1`, invID).Scan(&invNo, &invType, &refID) == nil {
+		href := "/admin/shipments/" + refID
+		if invType == "ASSISTED_PURCHASE" || invType == "ASSISTED_SHOPPING" {
+			href = "/admin/shopping/" + refID
+		}
+		notifyAdmins(ctx, h.db,
+			"Payment Proof Uploaded — "+invNo,
+			"Customer submitted payment proof for admin verification.",
+			href,
+		)
 	}
 
 	c.JSON(http.StatusOK, gin.H{"status": "PENDING_APPROVAL", "message": "payment proof submitted for admin approval"})
