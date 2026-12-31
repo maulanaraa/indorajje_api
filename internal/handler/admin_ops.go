@@ -320,7 +320,11 @@ func (h *AdminOpsHandler) VerifyPackageInvoice(c *gin.Context) {
 	} else {
 		notifBody = "Reason: " + notifBody
 	}
-	notifyCustomer(ctx, h.db, h.email, userID, fmt.Sprintf("Invoice %s for %s", newInvStatus, pkgNo), notifBody, "/dashboard/warehouse")
+	notifEmail := h.email
+	if req.Action != "REJECT" {
+		notifEmail = nil
+	}
+	notifyCustomer(ctx, h.db, notifEmail, userID, fmt.Sprintf("Invoice %s for %s", newInvStatus, pkgNo), notifBody, "/dashboard/warehouse")
 
 	c.JSON(http.StatusOK, gin.H{"packageNo": pkgNo, "invoiceVerifyStatus": newInvStatus, "status": newPkgStatus})
 }
@@ -718,7 +722,7 @@ func (h *AdminOpsHandler) CompleteShopping(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
 		return
 	}
-	notifyCustomer(ctx, h.db, h.email, userID, "Shopping Completed — "+orderNo, "Your assisted shopping items have been purchased and are on the way to our warehouse.", "/dashboard/assisted-shopping")
+	notifyCustomer(ctx, h.db, nil, userID, "Shopping Completed — "+orderNo, "Your assisted shopping items have been purchased and are on the way to our warehouse.", "/dashboard/assisted-shopping")
 	c.JSON(http.StatusOK, gin.H{"orderNo": orderNo, "status": "IN_WAREHOUSE"})
 }
 
@@ -939,7 +943,11 @@ func (h *AdminOpsHandler) AddTrackingEvent(c *gin.Context) {
 		return
 	}
 
-	notifyCustomer(ctx, h.db, h.email, userID, fmt.Sprintf("Shipment Update — %s", shipmentNo), fmt.Sprintf("[%s] %s — %s", req.Status, strings.TrimSpace(req.Location), strings.TrimSpace(req.Description)), "/dashboard/shipments")
+	var trackingEmail *service.EmailService
+	if req.Status == "DELIVERED" || req.Status == "EXCEPTION_HOLD" {
+		trackingEmail = h.email
+	}
+	notifyCustomer(ctx, h.db, trackingEmail, userID, fmt.Sprintf("Shipment Update — %s", shipmentNo), fmt.Sprintf("[%s] %s — %s", req.Status, strings.TrimSpace(req.Location), strings.TrimSpace(req.Description)), "/dashboard/shipments")
 	c.JSON(http.StatusCreated, gin.H{"id": id, "status": req.Status})
 }
 
@@ -1698,7 +1706,7 @@ func (h *AdminOpsHandler) MapShoppingItems(c *gin.Context) {
 		return
 	}
 
-	notifyCustomer(ctx, h.db, h.email, pkgUserID, "Item Arrived at Warehouse — "+orderNo, fmt.Sprintf("Your item %q has arrived at our Tangerang warehouse and was mapped to package %s.", productName, pkgNo), "/dashboard/warehouse")
+	notifyCustomer(ctx, h.db, nil, pkgUserID, "Item Arrived at Warehouse — "+orderNo, fmt.Sprintf("Your item %q has arrived at our Tangerang warehouse and was mapped to package %s.", productName, pkgNo), "/dashboard/warehouse")
 
 	c.JSON(http.StatusOK, gin.H{
 		"ok":              true,
@@ -2272,7 +2280,7 @@ func (h *AdminOpsHandler) ToggleMissingDocs(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed updating missing documents"})
 			return
 		}
-		notifyCustomer(ctx, h.db, h.email, userID, "Package Ready to Send — "+pkgNo, "Missing documents have been resolved and your package is ready to ship.", "/dashboard/warehouse")
+		notifyCustomer(ctx, h.db, nil, userID, "Package Ready to Send — "+pkgNo, "Missing documents have been resolved and your package is ready to ship.", "/dashboard/warehouse")
 		c.JSON(http.StatusOK, gin.H{"missingDocsResolved": true, "status": "READY_TO_SEND"})
 		return
 	}
