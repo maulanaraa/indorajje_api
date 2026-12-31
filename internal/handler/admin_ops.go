@@ -2031,10 +2031,13 @@ func (h *AdminOpsHandler) appendPhotoKey(c *gin.Context, table string) {
 func (h *AdminOpsHandler) UpdateShoppingItem(c *gin.Context) {
 	reqID := c.Param("id")
 	var req struct {
+		ItemID       string   `json:"itemId"`
 		ProductName  string   `json:"productName"`
 		Brand        string   `json:"brand"`
 		Color        string   `json:"color"`
 		Size         string   `json:"size"`
+		UnitPriceUsd *float64 `json:"unitPriceUsd"`
+		Available    *bool    `json:"available"`
 		ItemPriceUsd *float64 `json:"itemPriceUsd"`
 		MarginUsd    *float64 `json:"marginUsd"`
 	}
@@ -2065,6 +2068,28 @@ func (h *AdminOpsHandler) UpdateShoppingItem(c *gin.Context) {
 	if srStatus != "PENDING_QUOTE" && srStatus != "QUOTED" && srStatus != "APPROVED" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "cannot edit item price after payment or purchase"})
 		return
+	}
+
+	if req.ItemID != "" {
+		avail := true
+		if req.Available != nil {
+			avail = *req.Available
+		}
+		unitP := 0.0
+		if req.UnitPriceUsd != nil && *req.UnitPriceUsd >= 0 {
+			unitP = *req.UnitPriceUsd
+		}
+		_, _ = tx.Exec(ctx, `
+			UPDATE shopping_request_items
+			SET product_name = COALESCE(NULLIF($2, ''), product_name),
+			    brand = $3,
+			    color = $4,
+			    size = $5,
+			    unit_price_usd = $6,
+			    available = $7
+			WHERE id = $1::uuid AND request_id = $8::uuid
+		`, req.ItemID, strings.TrimSpace(req.ProductName), strings.TrimSpace(req.Brand),
+			strings.TrimSpace(req.Color), strings.TrimSpace(req.Size), unitP, avail, reqID)
 	}
 
 	if req.ItemPriceUsd != nil && *req.ItemPriceUsd >= 0 {
